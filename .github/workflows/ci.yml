@@ -40,4 +40,12 @@ jobs:
 
       - name: Pytest
         # No secrets: live tests are skipped without --run-live and TINKER_API_KEY.
+        # The proxies point at a closed port, so a test that reaches the network
+        # (Tinker, Hugging Face, tiktoken downloads) fails instead of passing quietly.
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          HTTP_PROXY: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+          NO_PROXY: ""
         run: pytest

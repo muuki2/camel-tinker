@@ -111,7 +111,7 @@ TINKER_BASE_MODEL=Qwen/Qwen3.5-4B python examples/minimal_loop.py --train   # + 
 | Training data | exact: prompt rendered by the same code as inference, then the sampled tokens | re-rendered from text, so it can drift (see Limitations) |
 | `model` | base model name or `tinker://` checkpoint | `tinker://` sampler checkpoint (base model names undocumented) |
 | Streaming, `response_format`, forced `tool_choice` | not supported (raises) | as the endpoint supports |
-| Extra setup | downloads the model's tokenizer from Hugging Face | none |
+| Extra downloads | the model's tokenizer, from Hugging Face | a tiktoken encoding, for CAMEL's default token counter (pass `token_counter=` to avoid) |
 
 Use `"native"` when you will train on what you record. It renders prompts with
 the same renderer `train` uses and keeps the exact sampled tokens, so training

@@ -28,6 +28,11 @@ from .fakes import FakeSamplingClient, FakeServiceClient, ScriptedOpenAI, fake_r
 CHECKPOINT = "tinker://run-123/sampler_weights/final"
 
 
+def offline_counter() -> TokenizerTokenCounter:
+    """CAMEL's default counter for the openai transport downloads a tiktoken encoding."""
+    return TokenizerTokenCounter(fake_renderer().tokenizer)
+
+
 def native_model(script: list[str], **kwargs: Any):
     sampler = FakeSamplingClient(script)
     model = create_tinker_model(
@@ -137,7 +142,7 @@ def test_openai_backend_runs_a_tool_using_agent(monkeypatch: pytest.MonkeyPatch)
     stub = OpenAIStub([OPENAI_TOOL_CALL, OPENAI_FINAL])
     stub.install(monkeypatch)
 
-    model = create_tinker_model(CHECKPOINT, transport="openai")
+    model = create_tinker_model(CHECKPOINT, transport="openai", token_counter=offline_counter())
     response = make_agent(model).step(QUESTION)
 
     assert response.msgs[0].content == "The answer is 5."
@@ -155,7 +160,7 @@ def test_openai_backend_runs_a_tool_using_agent_async(monkeypatch: pytest.Monkey
     monkeypatch.setenv("TINKER_API_KEY", "test-key")
     stub = OpenAIStub([OPENAI_TOOL_CALL, OPENAI_FINAL])
     stub.install(monkeypatch)
-    model = create_tinker_model(CHECKPOINT, transport="openai")
+    model = create_tinker_model(CHECKPOINT, transport="openai", token_counter=offline_counter())
     response = asyncio.run(make_agent(model).astep(QUESTION))
     assert response.msgs[0].content == "The answer is 5."
     assert stub.async_ is not None
@@ -190,7 +195,13 @@ def test_recorder_wraps_both_transports(tmp_path: Path, monkeypatch: pytest.Monk
 
     monkeypatch.setenv("TINKER_API_KEY", "secret-key-value")
     OpenAIStub([OPENAI_TOOL_CALL, OPENAI_FINAL]).install(monkeypatch)
-    remote = create_tinker_model(CHECKPOINT, transport="openai", recorder=recorder, agent_id="o")
+    remote = create_tinker_model(
+        CHECKPOINT,
+        transport="openai",
+        recorder=recorder,
+        agent_id="o",
+        token_counter=offline_counter(),
+    )
     make_agent(remote).step(QUESTION)
 
     records = [json.loads(line) for line in recorder.path.read_text().splitlines()]

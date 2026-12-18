@@ -6,7 +6,7 @@ import pytest
 
 from camel_tinker import TrainConfig, TrajectoryRecorder, build_conversations, train
 from camel_tinker import backend as backend_module
-from camel_tinker.backend import create_tinker_model
+from camel_tinker.backend import TokenizerTokenCounter, create_tinker_model
 from camel_tinker.rendering import SAMPLED_KEY
 
 from .agent_helpers import (
@@ -41,7 +41,11 @@ def openai_backend(recorder: TrajectoryRecorder, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         backend_module, "AsyncOpenAI", lambda **kw: ScriptedOpenAI(script, is_async=True, **kw)
     )
-    return create_tinker_model(CHECKPOINT, transport="openai", recorder=recorder)
+    # CAMEL's default counter for this transport would download a tiktoken encoding.
+    counter = TokenizerTokenCounter(fake_renderer().tokenizer)
+    return create_tinker_model(
+        CHECKPOINT, transport="openai", recorder=recorder, token_counter=counter
+    )
 
 
 @pytest.mark.parametrize("transport", ["native", "openai"])
