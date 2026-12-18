@@ -218,6 +218,9 @@ class _ScriptedCompletions:
     def create(self, **kwargs: Any) -> ChatCompletion:
         return self._owner._respond(kwargs)
 
+    def parse(self, **kwargs: Any) -> ChatCompletion:
+        return self._owner._respond(kwargs)
+
 
 class _AsyncScriptedCompletions:
     def __init__(self, owner: ScriptedOpenAI) -> None:
