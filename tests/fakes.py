@@ -186,8 +186,16 @@ class FakeTrainingClient:
 
 
 class FakeServiceClient:
-    def __init__(self) -> None:
+    def __init__(self, sampling_script: Sequence[str | list[int]] = ()) -> None:
         self.training_clients: list[FakeTrainingClient] = []
+        self.sampling_requests: list[dict[str, str | None]] = []
+        self._sampling_script = list(sampling_script)
+
+    def create_sampling_client(
+        self, model_path: str | None = None, base_model: str | None = None, **_: Any
+    ) -> FakeFuture[FakeSamplingClient]:
+        self.sampling_requests.append({"model_path": model_path, "base_model": base_model})
+        return FakeFuture(FakeSamplingClient(self._sampling_script))
 
     def create_lora_training_client(
         self, base_model: str, rank: int = 32, **_: Any
