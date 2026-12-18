@@ -81,7 +81,7 @@ def test_minimal_loop_runs_trains_reloads_and_asks(
     assert "[run 0] What is 17 + 25? -> '42'" in out
     assert "[run 3] What is 250 + 250 * 2? -> '750'" in out
     assert "Plan: 4 conversations" in out
-    assert "checkpoint: tinker://fake-run/sampler_weights/camel-tinker-" in out
+    assert "Checkpoint: tinker://fake-run/sampler_weights/camel-tinker-" in out
     assert "[tuned] What is 13 * 11 + 4? -> '147'" in out
     assert (tmp_path / "trajectories.jsonl").exists()
     assert (tmp_path / "conversations.jsonl").exists()

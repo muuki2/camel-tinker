@@ -1,22 +1,28 @@
-"""Minimal loop: run a tool-using agent, record it, fine-tune, reload, ask.
+"""Minimal loop: run an agent with tools, record it, train, load the checkpoint, ask.
 
-1. Run a CAMEL agent with calculator tools on a Tinker model a few times, with
-   the trajectory recorder on.
-2. Build one training conversation per run and fine-tune a LoRA adapter on them.
-3. Reload the new checkpoint and ask it one question.
+The script does these steps:
 
-This calls the Tinker API and costs money, even without --train (sampling is
-billed). Needs, in the environment:
+1. It runs a CAMEL agent with calculator tools on a Tinker model. It does this
+   for each question, with the trajectory recorder on.
+2. It makes one training conversation for each run. Then it trains a LoRA
+   adapter on these conversations.
+3. It loads the new checkpoint and asks it one question.
 
-    TINKER_API_KEY     your Tinker API key
-    TINKER_BASE_MODEL  a chat model whose renderer supports tools, e.g. Qwen/Qwen3.5-4B
+WARNING: This script calls the Tinker API and costs money. Sampling costs
+money also without --train.
+
+Set these environment variables:
+
+    TINKER_API_KEY     Your Tinker API key.
+    TINKER_BASE_MODEL  A chat model with tool support, for example Qwen/Qwen3.5-4B.
 
 Usage:
 
-    python examples/minimal_loop.py            # sample and record, then a dry run
-    python examples/minimal_loop.py --train    # also train, reload and ask
+    python examples/minimal_loop.py            # Sample, record, and do a dry run.
+    python examples/minimal_loop.py --train    # Also train, load, and ask.
 
-Outputs go to runs/minimal/ (trajectories.jsonl, conversations.jsonl).
+The script writes its output to runs/minimal/: trajectories.jsonl and
+conversations.jsonl.
 """
 
 from __future__ import annotations
@@ -90,19 +96,31 @@ def make_agent(model: Any) -> ChatAgent:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run a tool-using agent, record it, fine-tune, reload, ask."
+        description="Run an agent with tools, record it, train, load the checkpoint, ask."
     )
-    parser.add_argument("--transport", choices=["native", "openai"], default="native")
+    parser.add_argument(
+        "--transport", choices=["native", "openai"], default="native", help="Transport to Tinker."
+    )
     parser.add_argument(
         "--model",
-        help="model to sample from in step 1 (default: TINKER_BASE_MODEL); the openai "
-        "transport may need a tinker:// sampler checkpoint path here",
+        help="Model for step 1. The default is TINKER_BASE_MODEL. The openai transport "
+        "can need a tinker:// checkpoint path.",
     )
-    parser.add_argument("--train", action="store_true", help="train, reload and ask (costs more)")
-    parser.add_argument("--out", type=Path, default=Path("runs/minimal"))
-    parser.add_argument("--max-tokens", type=int, default=1024, help="per completion")
-    parser.add_argument("--max-train-tokens", type=int, default=50_000, help="hard cap")
-    parser.add_argument("--checkpoint-ttl", type=int, default=24 * 3600, help="seconds")
+    parser.add_argument(
+        "--train", action="store_true", help="Also train, load, and ask. This costs more."
+    )
+    parser.add_argument(
+        "--out", type=Path, default=Path("runs/minimal"), help="Folder for the output files."
+    )
+    parser.add_argument(
+        "--max-tokens", type=int, default=1024, help="Token limit for each completion."
+    )
+    parser.add_argument(
+        "--max-train-tokens", type=int, default=50_000, help="Hard limit on training tokens."
+    )
+    parser.add_argument(
+        "--checkpoint-ttl", type=int, default=24 * 3600, help="Checkpoint lifetime in seconds."
+    )
     return parser.parse_args()
 
 
@@ -128,7 +146,7 @@ def main() -> None:
         model_config_dict=request_defaults,
     )
 
-    # 1. Run the agent a few times; each question is its own run.
+    # Step 1: Run the agent on each question. Each question is a different run.
     for index, question in enumerate(QUESTIONS):
         recorder.new_run(f"episode-{index}")
         with recorder.tag(agent_id="calculator"):
@@ -137,11 +155,11 @@ def main() -> None:
         calls = [f"{c.tool_name}{c.args}" for c in response.info["tool_calls"]]
         print(f"[run {index}] {question} -> {answer!r} tools={calls}")
 
-    # 2. Build the dataset and fine-tune.
+    # Step 2: Make the dataset and train.
     conversations = build_conversations(recorder.path)
     save_conversations(conversations, args.out / "conversations.jsonl")
     if not conversations:
-        sys.exit("No trainable conversations were recorded.")
+        sys.exit("The recorder found no turns for training.")
 
     config = TrainConfig(
         base_model=base_model,
@@ -155,14 +173,14 @@ def main() -> None:
     plan = train(conversations, config, dry_run=True).plan
     print("Plan:", plan.summary())
     if not args.train:
-        print("Dry run only; pass --train to fine-tune.")
+        print("This was a dry run. To train, add --train.")
         return
 
     result = train(conversations, config)
-    print(f"Trained on {result.tokens_used} tokens; checkpoint: {result.sampler_path}")
+    print(f"Training used {result.tokens_used} tokens. Checkpoint: {result.sampler_path}")
     assert result.sampler_path is not None
 
-    # 3. Reload the checkpoint and ask one question.
+    # Step 3: Load the checkpoint and ask one question.
     tuned = create_tinker_model(
         result.sampler_path,
         transport=args.transport,

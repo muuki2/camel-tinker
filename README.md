@@ -1,51 +1,93 @@
 # camel-tinker
 
-Fine-tune [CAMEL-AI](https://github.com/camel-ai/camel) agents on their own
-trajectories with [Tinker](https://tinker-docs.thinkingmachines.ai), Thinking
-Machines' LoRA fine-tuning API.
+camel-tinker connects [CAMEL-AI](https://github.com/camel-ai/camel) agents to
+[Tinker](https://tinker-docs.thinkingmachines.ai). Tinker is the LoRA training
+API from Thinking Machines. With camel-tinker, you can train agents on their
+own trajectories.
 
-camel-tinker does three things:
+## What camel-tinker does
 
-1. **Run** a CAMEL agent on a Tinker-hosted base model or LoRA checkpoint:
-   `create_tinker_model(...)` returns a normal CAMEL model backend.
-2. **Record** every request and response the agents make to JSONL, tagged by
-   run and agent: `TrajectoryRecorder`.
-3. **Train** on those records: `build_conversations(...)` turns them into one
-   conversation per agent per run, and `train(...)` runs LoRA fine-tuning on
-   Tinker and returns a checkpoint path that step 1 can load.
+camel-tinker has three functions:
 
-It is a general bridge: there is nothing specific to any one self-improvement
-method, so it can sit under loops such as prompt optimization, rejection
-sampling or self-distillation.
+1. **Run.** `create_tinker_model` gives a CAMEL model backend. The backend uses
+   a Tinker base model or a Tinker checkpoint.
+2. **Record.** `TrajectoryRecorder` writes each model request and each model
+   response to a JSONL file. Each record has a run ID and an agent ID.
+3. **Train.** `build_conversations` makes one conversation for each agent in
+   each run. `train` uses these conversations to train a LoRA adapter on
+   Tinker. `train` gives a checkpoint path, and `create_tinker_model` can load
+   this path.
 
-> **Cost warning.** Sampling and training on Tinker are billed per token, and
-> nothing here is free once it reaches Tinker. Use small models while
-> experimenting, set `max_tokens` on requests, run `train(..., dry_run=True)`
-> first, and set `TrainConfig.max_train_tokens` to what you are willing to
-> spend. The offline test suite never contacts Tinker.
+camel-tinker is general. It contains no code for one specific
+self-improvement method. You can use it as the base of a loop, for example
+prompt optimization, rejection sampling, or self-distillation.
+
+> **WARNING: Tinker charges for each token that it samples and trains.**
+> Before you start, do these steps:
+>
+> - Use a small model for tests.
+> - Set `max_tokens` on requests.
+> - Do a dry run first: `train(..., dry_run=True)`.
+> - Set `TrainConfig.max_train_tokens` to the maximum number of training
+>   tokens that you agree to pay for.
+>
+> The offline tests do not connect to Tinker.
+
+## Terms
+
+This document uses these terms:
+
+- **Run**: one execution of your agents, for example one episode.
+- **Turn**: one response from the model to one request.
+- **Record**: one line in the JSONL file. One record is one model call.
+- **Transport**: the method that the backend uses to connect to Tinker.
+- **Checkpoint**: a LoRA sampler checkpoint on Tinker. Its path starts with
+  `tinker://`.
+
+## Requirements
+
+- Python 3.11 or later. `tinker` and `tinker-cookbook` require Python 3.11.
+- A Tinker API key. You need the key only for calls to Tinker.
 
 ## Install
 
-Python 3.11 or newer (required by `tinker` and `tinker-cookbook`).
+1. Install camel-tinker:
 
-```bash
-pip install "camel-tinker @ git+<repository-url>"   # or: pip install -e . from a checkout
-pip install "mcp<2"
-```
+   ```bash
+   pip install "camel-tinker @ git+<repository-url>"
+   ```
 
-camel-ai 0.2.90, the latest stable release, fails to import with `mcp` 2.x
-(`from camel.agents import ChatAgent` raises `ImportError`), so pin `mcp<2`
-until camel-ai fixes it. `constraints.txt` holds the pins used for development:
-`pip install -c constraints.txt -e ".[dev]"`.
+   To install from a local copy, use `pip install -e .` in the repository.
 
-Set your key in the environment; camel-tinker reads it from nowhere else and
-never writes it to disk or logs:
+2. Install `mcp` version 1:
 
-```bash
-export TINKER_API_KEY=...
-```
+   ```bash
+   pip install "mcp<2"
+   ```
+
+   camel-ai 0.2.90 does not import with `mcp` 2.x: `from camel.agents import
+   ChatAgent` raises `ImportError`. Keep this pin until camel-ai fixes the
+   problem.
+
+3. Put your API key in the environment:
+
+   ```bash
+   export TINKER_API_KEY=...
+   ```
+
+   camel-tinker reads the key only from this variable. camel-tinker does not
+   write the key to a file or to a log.
+
+For development, see [Development](#development).
 
 ## Quickstart
+
+The example that follows does these steps:
+
+1. It runs a calculator agent on two questions and records the model calls.
+2. It makes the conversations.
+3. It does a dry run, then it trains.
+4. It loads the new checkpoint.
 
 ```python
 from camel.agents import ChatAgent
@@ -70,89 +112,109 @@ def add(a: int, b: int) -> int:
     return a + b
 
 
-base_model = "Qwen/Qwen3.5-4B"  # a chat model whose renderer supports tools
+base_model = "Qwen/Qwen3.5-4B"  # A chat model with tool support.
 recorder = TrajectoryRecorder("runs/trajectories.jsonl")
 model = create_tinker_model(base_model, recorder=recorder, model_config_dict={"max_tokens": 1024})
 
 for question in ["What is 17 + 25?", "What is 120 + 7?"]:
-    recorder.new_run()  # one run per episode
+    recorder.new_run()  # One run for each question.
     agent = ChatAgent(system_message="Use the add tool.", model=model, tools=[FunctionTool(add)])
     with recorder.tag(agent_id="calculator"):
         agent.step(question)
 
 conversations = build_conversations(recorder.path)
 config = TrainConfig(base_model=base_model, max_train_tokens=50_000, lora_rank=8)
-print(train(conversations, config, dry_run=True).plan.summary())  # no Tinker calls
+print(train(conversations, config, dry_run=True).plan.summary())  # No calls to Tinker.
 
-result = train(conversations, config)  # costs money
+result = train(conversations, config)  # This costs money.
 tuned = create_tinker_model(
     result.sampler_path, base_model=base_model, renderer_name=result.renderer_name
 )
 ```
 
-`examples/minimal_loop.py` is the same loop as a script:
+The script `examples/minimal_loop.py` does the same loop:
 
 ```bash
-TINKER_BASE_MODEL=Qwen/Qwen3.5-4B python examples/minimal_loop.py           # sample + dry run
-TINKER_BASE_MODEL=Qwen/Qwen3.5-4B python examples/minimal_loop.py --train   # + train, reload, ask
+# Sample, record, and do a dry run:
+TINKER_BASE_MODEL=Qwen/Qwen3.5-4B python examples/minimal_loop.py
+
+# Also train, load the checkpoint, and ask one question:
+TINKER_BASE_MODEL=Qwen/Qwen3.5-4B python examples/minimal_loop.py --train
 ```
 
-## The two transports
+The script samples from Tinker in the two modes. Sampling costs money.
 
-`create_tinker_model(model, transport=...)` returns CAMEL's
-`OpenAICompatibleModel` either way; only the client inside differs.
+## Transports
+
+`create_tinker_model(model, transport=...)` always gives the CAMEL class
+`OpenAICompatibleModel`. Only the client in the backend is different.
 
 | | `"native"` (default) | `"openai"` |
 | --- | --- | --- |
-| How it reaches Tinker | Tinker SDK `SamplingClient` | Tinker's OpenAI-compatible endpoint (beta) |
-| Who renders the chat | tinker-cookbook renderer, in your process | Tinker's server |
-| Tool calls | parsed from the model's text by the renderer | returned by the endpoint as `tool_calls` |
-| Records include sampled token ids | yes | no (the endpoint returns text) |
-| Training data | exact: prompt rendered by the same code as inference, then the sampled tokens | re-rendered from text, so it can drift (see Limitations) |
-| `model` | base model name or `tinker://` checkpoint | `tinker://` sampler checkpoint (base model names undocumented) |
-| Streaming, `response_format`, forced `tool_choice` | not supported (raises) | as the endpoint supports |
-| Extra downloads | the model's tokenizer, from Hugging Face | a tiktoken encoding, for CAMEL's default token counter (pass `token_counter=` to avoid) |
+| Connection to Tinker | Tinker SDK `SamplingClient` | Tinker OpenAI-compatible endpoint (beta) |
+| Chat template | tinker-cookbook renderer, in your process | Tinker server |
+| Tool calls | The renderer parses the model text. | The endpoint returns `tool_calls`. |
+| Sampled token IDs in the records | Yes | No. The endpoint returns only text. |
+| Training data | Exact: the inference prompt, then the sampled tokens. | Rendered again from text. It can be different from inference. See [Limitations](#limitations). |
+| Value of `model` | Base model name or checkpoint path | Checkpoint path. Base model names are not documented. |
+| Streaming, `response_format`, forced `tool_choice` | Not supported. They raise an error. | Supported if the endpoint supports them. |
+| Downloads | The model tokenizer, from Hugging Face | A tiktoken encoding for the default CAMEL token counter. To prevent this download, set `token_counter=`. |
 
-Use `"native"` when you will train on what you record. It renders prompts with
-the same renderer `train` uses and keeps the exact sampled tokens, so training
-shows the model what it saw and what it produced.
-`tests/test_render_match.py` checks this token for token, for a conversation
-with tool calls. The `"openai"` transport is useful for tools that only speak
-OpenAI, and for comparing against the native path.
+Select the transport as follows:
 
-The endpoint URL defaults to
-`https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1`; override
-it with `base_url=` or `TINKER_OPENAI_BASE_URL`.
+- If you train on the records, use `"native"`. The native transport makes
+  the prompt with the same renderer as `train`. It also keeps the exact sampled
+  tokens. As a result, the training data is the same as the data that the model
+  saw and wrote. `tests/test_render_match.py` examines this token by token, for
+  a conversation with tool calls.
+- Use `"openai"` for tools that support only the OpenAI API. You can also use it
+  to compare results with the native transport.
 
-## Recording
+The default endpoint URL is
+`https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1`. To
+change it, set `base_url=` or the environment variable `TINKER_OPENAI_BASE_URL`.
+
+## Record trajectories
 
 ```python
 recorder = TrajectoryRecorder("runs/t.jsonl", run_id="episode-1")
 model = create_tinker_model(base_model, recorder=recorder)
 ```
 
-Each call appends one JSON line with `run_id`, `agent_id`, `timestamp`,
-`seq`, `transport`, `model`, `messages`, `tools`, `params`, the `response`
-message (with `tool_calls` and `reasoning_content`), `finish_reason`, `usage`,
-`latency_s`, `error`, and for the native transport `tinker.completion_token_ids`
-with the renderer and base model.
+Each model call adds one record to the file. A record has these fields:
 
-Several agents usually share one model. To tell their calls apart, either:
+- `run_id`, `agent_id`: the run and the agent of the call.
+- `timestamp`, `seq`: the time and the order of the call.
+- `transport`, `model`: the transport and the model name.
+- `messages`, `tools`, `params`: the request.
+- `response`: the response message, with `tool_calls` and `reasoning_content`.
+- `finish_reason`, `usage`, `latency_s`, `error`: the result of the call.
+- `tinker`: the sampled token IDs (`completion_token_ids`), the renderer, and
+  the base model. Only the native transport fills this field.
 
-- give each agent its own backend with a fixed id:
-  `create_tinker_model(..., recorder=recorder, agent_id="critic")` (pass the
-  same `sampling_client=` to avoid loading the model twice), or
-- share one backend and tag the calls: `with recorder.tag(agent_id="critic"):
-  critic.step(...)`.
+### Identify the agents
 
-A fixed `agent_id` wins over tags. Tags are context variables: they follow
-asyncio tasks started inside the block, but a new thread starts untagged, so
-tag inside the thread. `recorder.new_run()` starts a new default run id, and
-`recorder.tag(run_id=...)` sets one for a block. Writes are locked per file, so
-one recorder is safe across threads and asyncio tasks; give each process its
-own file.
+Usually, many agents use the same model. To identify the calls of each agent,
+use one of these two methods:
 
-## Building a dataset
+- **Method 1.** Give each agent its own backend with a fixed agent ID:
+  `create_tinker_model(..., recorder=recorder, agent_id="critic")`. To load the
+  model only one time, give the same `sampling_client=` to each backend.
+- **Method 2.** Use one backend for all agents, and tag the calls of each agent:
+  `with recorder.tag(agent_id="critic"): critic.step(...)`.
+
+These rules apply:
+
+- A fixed agent ID has priority over a tag.
+- A tag is a context variable. An asyncio task that starts in the `with` block
+  gets the tag. A new thread does not get the tag. Thus, set the tag in the
+  thread.
+- `recorder.new_run()` starts a new default run ID. `recorder.tag(run_id=...)`
+  sets a run ID for one block.
+- A lock for each file prevents mixed lines. Thus, you can use one recorder in
+  many threads and asyncio tasks. Use a different file for each process.
+
+## Make a dataset
 
 ```python
 def strip_hint(messages):
@@ -165,31 +227,39 @@ def strip_hint(messages):
 conversations = build_conversations("runs/t.jsonl", transform=strip_hint)
 ```
 
-- One conversation per agent per run, keeping tool calls and tool results.
-  If an agent's history is reset or truncated within a run, or its tools
-  change, each unbroken stretch becomes its own conversation (with a warning).
-- CAMEL does not send an assistant's reasoning back to the model. The builder
-  restores it from the recorded responses and attaches the sampled token ids.
-- Assistant turns that no recorded response produced, such as text written
-  into an agent's memory, are kept as context with `"trainable": False`.
-  Responses cut off by `max_tokens` are not trained unless
-  `include_truncated=True`.
-- `transform` receives a deep copy of each conversation's messages and returns
-  the messages to train on. Editing a turn that has sampled token ids makes the
-  trainer re-render that turn from text, with a warning.
-- `save_conversations` and `load_conversations` store conversations as JSONL.
+`build_conversations` operates as follows:
 
-## Training
+- It makes one conversation for each agent in each run. It keeps the tool calls
+  and the tool results.
+- The history of an agent can be reset or cut in a run. The tools of an agent
+  can also change. In these cases, `build_conversations` makes one conversation
+  for each continuous part, and it logs a warning.
+- CAMEL does not send the reasoning of an assistant back to the model.
+  `build_conversations` gets the reasoning from the recorded responses. It also
+  attaches the sampled token IDs.
+- Some assistant turns do not come from a recorded response, for example text
+  that a program wrote into the memory of an agent. `build_conversations` keeps
+  these turns as context and sets `"trainable": False` on them.
+- If a response stopped at `max_tokens`, `train` does not use it. To use it,
+  set `include_truncated=True`.
+- `transform` gets a deep copy of the messages of each conversation. It must
+  return the messages for training.
+- If `transform` changes a turn that has sampled token IDs, the trainer renders
+  that turn again from text. The trainer also logs a warning.
+- `save_conversations` writes conversations to a JSONL file.
+  `load_conversations` reads them.
+
+## Train
 
 ```python
 config = TrainConfig(
-    base_model="Qwen/Qwen3.5-4B",  # the model the conversations were sampled from
-    max_train_tokens=200_000,  # hard cap, see below
+    base_model="Qwen/Qwen3.5-4B",  # The model that sampled the conversations.
+    max_train_tokens=200_000,  # Hard limit. See the list below.
     lora_rank=32,
     learning_rate=1e-4,
     epochs=1,
     batch_size=8,
-    validation_split=0.1,  # split by conversation
+    validation_split=0.1,  # The split is by conversation.
 )
 plan = train(conversations, config, dry_run=True).plan
 print(plan.summary())
@@ -197,61 +267,85 @@ result = train(conversations, config)
 result.sampler_path  # tinker://<run>/sampler_weights/<name>
 ```
 
-- Each trainable assistant turn becomes one example: the prompt the model saw
-  for that turn, then the turn, with loss on the turn's tokens only.
-- The renderer is `config.renderer_name`, or else the one tinker-cookbook
-  recommends for the base model. The native transport chooses its renderer the
-  same way, so leave both at the default or set both to the same name.
-- `max_train_tokens` caps all tokens sent to Tinker's training API in the run:
-  forward-backward passes for every epoch plus validation forward passes.
-  `train` raises `TokenBudgetExceeded` before creating a training client if
-  the plan is over the cap, and checks again before each batch.
-- `dry_run=True` builds every example and reports counts and planned tokens
-  without calling Tinker (it loads the tokenizer, a free Hugging Face download).
-- The checkpoint comes from `save_weights_for_sampler`; set
-  `checkpoint_ttl_seconds` to let throwaway checkpoints expire.
+`train` operates as follows:
+
+- Each trainable assistant turn is one training example. The example contains
+  the prompt that the model saw for that turn, then the turn. The loss applies
+  only to the tokens of the turn.
+- `train` uses the renderer `config.renderer_name`. If you do not set it,
+  `train` uses the renderer that tinker-cookbook recommends for the base model.
+  The native transport selects its renderer in the same way. Thus, use the
+  default for both, or set the same name for both.
+- `max_train_tokens` is a hard limit on all tokens that the run sends to the
+  Tinker training API. The limit includes the forward-backward passes of all
+  epochs and the validation forward passes.
+- If the plan is more than the limit, `train` raises `TokenBudgetExceeded`.
+  This occurs before `train` creates a training client. `train` also examines
+  the limit again before each batch.
+- `dry_run=True` makes all examples and reports the counts and the planned
+  tokens. It does not call Tinker. It loads the tokenizer from Hugging Face. This
+  download is free.
+- `train` saves the checkpoint with `save_weights_for_sampler`. To delete a test
+  checkpoint automatically, set `checkpoint_ttl_seconds`.
 
 ## Limitations
 
-- **Re-rendering can drift.** Data recorded over the `"openai"` transport has
-  no token ids, so training re-renders it from text with the cookbook
-  renderer. For Qwen3 thinking models, tinker-cookbook 0.8.2 renders one more
-  newline before a tool call that follows reasoning than the Hugging Face
-  template does (see `docs/api-notes.md`), so the fine-tune learns a format
-  the model never produced. Record with the native transport if you will train.
-- **Tool calls over the `"openai"` transport are unverified.** Tinker documents
-  them, but nobody has run them through this package against the live service
-  yet; `tests/test_live.py` checks it.
-- **The native transport covers what agents need, not the whole OpenAI API.**
-  No streaming, no `response_format` (structured output), `tool_choice` only
-  `"auto"`, custom `stop` strings only with renderers that stop on strings.
-  Unsupported options raise rather than being ignored.
-- **Text only.** Image and audio content raise `ConversionError`.
-- **Tools need a chat model whose renderer supports tools.** Base models and
-  Llama 3 (`role_colon`, `llama3` renderers) cannot use tools.
-- **One example per assistant turn** reproduces each inference prompt exactly,
-  but long conversations cost O(turns²) tokens. Packing turns for renderers
-  that allow it is future work.
-- **Token counts for CAMEL's context management are approximate** (the model's
-  tokenizer plus a fixed per-message overhead).
-- **Synchronous training.** `train` blocks until done; there is no resume from
-  a partial run.
-- Only the first choice of an `n > 1` completion is recorded.
+- **Training data from the `"openai"` transport can be different from
+  inference.** The endpoint returns only text. Thus, `train` renders these
+  turns again with the tinker-cookbook renderer. For Qwen3 thinking models,
+  tinker-cookbook 0.8.2 adds one newline more than the Hugging Face template.
+  This newline comes before a tool call that follows reasoning. The trained
+  model then learns a format that the model did not write. For more data, see
+  `docs/api-notes.md`. If you train on the records, use the native transport.
+- **Tool calls through the `"openai"` transport are not verified.** Tinker
+  documents them, but no test has run them on the live service with this
+  package. `tests/test_live.py` contains this test.
+- **The native transport supports only the parts of the OpenAI API that agents
+  use.** It does not support streaming or `response_format`. `tool_choice`
+  must be `"auto"`. A custom `stop` string works only with renderers that stop
+  on strings. An unsupported option raises an error. The transport does not
+  ignore it.
+- **camel-tinker supports only text.** Image content and audio content raise
+  `ConversionError`.
+- **Tools need a chat model with a renderer that supports tools.** Base models
+  and Llama 3 cannot use tools. They use the `role_colon` and `llama3`
+  renderers.
+- **Each assistant turn is one example.** This gives the exact inference prompt
+  for each turn. But the token cost increases with the square of the number of
+  turns. A future version can pack turns for the renderers that permit it.
+- **The CAMEL token counts are approximate.** CAMEL uses these counts to manage
+  the context. The count uses the model tokenizer and a fixed number of tokens
+  for each message.
+- **Training is synchronous.** `train` blocks until it is complete. You cannot
+  continue a run that stopped.
+- **The recorder keeps only the first choice.** If a request has `n > 1`, the
+  record contains only the first choice.
 
 ## Development
 
-```bash
-pip install -c constraints.txt -e ".[dev]"
-ruff check . && ruff format --check . && mypy && pytest
-```
+1. Install the package with the development tools:
 
-The unit and integration tests run offline. Fakes stand in for the Tinker
-clients and the OpenAI client, and a byte-level tokenizer with Qwen's chat
-tokens drives the real tinker-cookbook renderers. CI runs the same checks
-without secrets.
+   ```bash
+   pip install -c constraints.txt -e ".[dev]"
+   ```
 
-Live tests call Tinker and cost money. They are skipped unless you pass
-`--run-live` and set `TINKER_API_KEY`:
+2. Run the checks:
+
+   ```bash
+   ruff check . && ruff format --check . && mypy && pytest
+   ```
+
+The unit tests and the integration tests do not use the network. Fake objects
+replace the Tinker clients and the OpenAI client. A byte-level tokenizer with
+the Qwen chat tokens operates the real tinker-cookbook renderers. CI runs the
+same checks without secrets. In CI, the tests cannot connect to the network.
+
+### Live tests
+
+> **WARNING: The live tests call Tinker and cost money.**
+
+The live tests run only if you give `--run-live` and set `TINKER_API_KEY`. Set
+`TINKER_BASE_MODEL` to a chat model with tool support:
 
 ```bash
 TINKER_BASE_MODEL=Qwen/Qwen3.5-4B pytest tests/test_live.py --run-live -s

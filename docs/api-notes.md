@@ -1,199 +1,288 @@
 # API notes
 
-What camel-tinker relies on in its dependencies, checked against the installed
-source and the public docs on 2026-12-18. Re-check this file when upgrading any
-of these packages.
+This file lists the parts of the dependencies that camel-tinker uses. On
+2026-12-18, we examined the installed source code and the public documentation.
+If you upgrade one of these packages, examine these items again.
 
-## Versions checked
+Each item that comes from the original list of assumptions has one of these
+labels:
+
+- **Assumption: correct.** The source code agrees with the assumption.
+- **Assumption: incorrect.** The source code does not agree. The item gives
+  the correct data.
+- **Not verified.** A test needs a Tinker API key. We did not do this test.
+
+## Versions
 
 | Package | Version | Notes |
 | --- | --- | --- |
-| camel-ai | 0.2.90 | latest stable release on PyPI (0.2.91a7 is a pre-release) |
-| tinker | 0.43.0 | installed by tinker-cookbook |
+| camel-ai | 0.2.90 | The latest stable release on PyPI. 0.2.91a7 is a pre-release. |
+| tinker | 0.43.0 | tinker-cookbook installs it. |
 | tinker-cookbook | 0.8.2 | |
-| tml-renderers | 0.5.2 | installed by tinker-cookbook |
+| tml-renderers | 0.5.2 | tinker-cookbook installs it. |
 | openai | 3.73.0 | |
-| transformers | 5.27.1 | installed by tinker-cookbook |
-| torch | 2.16.0 | installed by tinker-cookbook |
-| mcp | 1.30.0 | pinned below 2 for development, see below |
-| Python | 3.12.13 | tinker and tinker-cookbook require 3.11 or newer |
+| transformers | 5.27.1 | tinker-cookbook installs it. |
+| torch | 2.16.0 | tinker-cookbook installs it. |
+| mcp | 1.30.0 | Pinned below version 2. See [Environment](#environment). |
+| Python | 3.12.13 and 3.11.12 | All tests pass on the two versions. |
 
-Sources: the installed packages under `site-packages`, and the documentation at
-<https://tinker-docs.thinkingmachines.ai> and <https://docs.camel-ai.org>.
+Sources:
 
-## Environment findings
+- The installed packages in `site-packages`.
+- <https://tinker-docs.thinkingmachines.ai>
+- <https://docs.camel-ai.org>
 
-- **Python 3.11 is the minimum.** `tinker` 0.43.0, `tinker-cookbook` 0.8.2 and
-  `tml-renderers` 0.5.2 all declare `Requires-Python: >=3.11`, so this package
-  cannot support 3.10.
-- **camel-ai 0.2.90 fails to import with mcp 2.x.** `camel/toolkits/base.py`
-  does `from mcp.server import FastMCP`; mcp 2.0 renamed it to
-  `mcp.server.mcpserver.MCPServer`. camel-ai requires `mcp>=1.3.0` with no
-  upper bound, so a fresh install picks mcp 2.3.0 and `from camel.agents import
-  ChatAgent` raises `ImportError`. `constraints.txt` pins `mcp<2` for
-  development and CI. It is not a package requirement yet.
+## Environment
+
+- **Python 3.11 is the minimum version.** `tinker` 0.43.0, `tinker-cookbook`
+  0.8.2, and `tml-renderers` 0.5.2 declare `Requires-Python: >=3.11`. Thus,
+  camel-tinker cannot support Python 3.10.
+- **camel-ai 0.2.90 does not import with mcp 2.x.**
+  - `camel/toolkits/base.py` contains `from mcp.server import FastMCP`.
+  - mcp 2.0 changed this name to `mcp.server.mcpserver.MCPServer`.
+  - camel-ai requires `mcp>=1.3.0` and gives no upper limit. Thus, a new
+    installation gets mcp 2.3.0.
+  - With mcp 2.3.0, `from camel.agents import ChatAgent` raises `ImportError`.
+  - `constraints.txt` pins `mcp<2` for development and CI. The package
+    requirements do not contain this pin.
 
 ## CAMEL (camel-ai 0.2.90)
 
-`camel/models/model_factory.py`, `camel/models/openai_compatible_model.py`,
-`camel/models/base_model.py`, `camel/agents/chat_agent.py`,
-`camel/messages/func_message.py`.
+Files:
 
-- `ModelFactory.create(model_platform, model_type, model_config_dict=None,
-  token_counter=None, api_key=None, url=None, timeout=None, max_retries=3,
-  client=None, async_client=None, **kwargs)`. With
-  `ModelPlatformType.OPENAI_COMPATIBLE_MODEL` and a string `model_type` it
-  builds `OpenAICompatibleModel`. **Matches the assumption.**
-- `client=` and `async_client=` replace the OpenAI clients CAMEL would build.
-  CAMEL calls `client.chat.completions.create(messages=..., model=...,
-  **model_config_dict, tools=...)`, `client.beta.chat.completions.parse(...)`
-  for `response_format`, and `client.beta.chat.completions.stream(...)` for
-  streamed structured output. `url` and `api_key` are then unused.
-  **Matches the assumption.**
-- `ChatAgent._get_model_response` raises `TypeError` unless the backend returns
-  an `openai.types.chat.ChatCompletion`, so the native client builds that type.
-- `ChatAgent._handle_batch_response` calls `json.loads` on every tool call's
-  `arguments`. Malformed arguments would crash the agent, so the native
-  transport never returns a call the renderer could not parse as a tool call.
-- What CAMEL sends back as history differs from what the model returned.
-  `reasoning_content` is dropped (`BaseMessage.to_openai_assistant_message`),
-  `<think>` blocks are stripped (`BaseModelBackend.preprocess_messages`), tool
-  arguments are re-serialized with `json.dumps(args, ensure_ascii=False)`, and
-  tool results carry `tool_call_id` but no `name`.
-- Without a `token_counter`, the backend uses `OpenAITokenCounter(GPT_4O_MINI)`,
-  which loads a tiktoken encoding (downloaded on first use).
-- An unknown model name (any Tinker model) gets `token_limit == 999_999_999`
-  and a warning, logged each time the limit is read.
-- camel-ai ships `py.typed`.
+- `camel/models/`: `model_factory.py`, `openai_compatible_model.py`, and
+  `base_model.py`.
+- `camel/agents/chat_agent.py`.
+- `camel/messages/func_message.py`.
+
+- **`ModelFactory.create`.** **Assumption: correct.**
+  - Signature: `create(model_platform, model_type, model_config_dict=None,
+    token_counter=None, api_key=None, url=None, timeout=None, max_retries=3,
+    client=None, async_client=None, **kwargs)`.
+  - With `ModelPlatformType.OPENAI_COMPATIBLE_MODEL` and a string
+    `model_type`, it makes an `OpenAICompatibleModel`.
+- **`client=` and `async_client=`.** **Assumption: correct.**
+  - These objects replace the OpenAI clients that CAMEL makes.
+  - CAMEL calls `client.chat.completions.create(messages=..., model=...,
+    **model_config_dict, tools=...)`.
+  - For `response_format`, CAMEL calls `client.beta.chat.completions.parse`.
+  - For streamed structured output, CAMEL calls
+    `client.beta.chat.completions.stream`.
+  - If you give a client, CAMEL does not use `url` or `api_key`.
+- **Response type.** `ChatAgent._get_model_response` raises `TypeError` if the
+  response is not an `openai.types.chat.ChatCompletion`. Thus, the native
+  client makes this type.
+- **Tool arguments.** `ChatAgent._handle_batch_response` calls `json.loads` on
+  the `arguments` of each tool call. Malformed arguments stop the agent with an
+  error. Thus, the native transport does not return a call as a tool call if
+  the renderer cannot parse it.
+- **History that CAMEL sends back to the model.** It is different from the
+  response of the model:
+  - CAMEL removes `reasoning_content`
+    (`BaseMessage.to_openai_assistant_message`).
+  - CAMEL removes `<think>` blocks (`BaseModelBackend.preprocess_messages`).
+  - CAMEL writes the tool arguments again with
+    `json.dumps(args, ensure_ascii=False)`.
+  - Tool results have `tool_call_id` but no `name`.
+- **Token counter.** If you do not give a `token_counter`, the backend uses
+  `OpenAITokenCounter(GPT_4O_MINI)`. This counter downloads a tiktoken encoding
+  at its first use.
+- **Token limit.** For an unknown model name, `token_limit` is `999_999_999`.
+  All Tinker model names are unknown to CAMEL. CAMEL logs a warning each time
+  it reads the limit.
+- **Type data.** camel-ai includes a `py.typed` file.
 
 ## Tinker SDK (tinker 0.43.0)
 
-`tinker/lib/public_interfaces/{service_client,sampling_client,training_client,api_future}.py`,
-`tinker/types/`, `tinker/lib/base_url.py`.
+Files:
 
-- `ServiceClient(user_metadata=None, project_id=None, *, display_name=None,
-  base_url=None, api_key=None, ...)`. The API key falls back to the
-  `TINKER_API_KEY` environment variable, then stored credentials. The default
-  base URL is `https://tinker.thinkingmachines.dev/services/tinker-prod`.
-- `create_lora_training_client(base_model, rank=32, seed=None, train_mlp=True,
-  train_attn=True, train_unembed=True, user_metadata=None, optimizer=None)`
-  returns a future; call `.result()`. **Matches the assumption.**
-- `create_sampling_client(model_path=None, base_model=None, ...)` returns a
-  future of a `SamplingClient`. `SamplingClient.get_base_model()` gives a
-  checkpoint's base model.
-- `TrainingClient.forward_backward(data, loss_fn, loss_fn_config=None)` and
-  `forward(...)` return `APIFuture[ForwardBackwardOutput]`;
-  `loss_fn_outputs[i]["logprobs"]` holds per-token log-probabilities.
-  `optim_step(optim_params=None, *, adam_params=None)` takes
-  `AdamParams(learning_rate, beta1, beta2, eps, weight_decay, grad_clip_norm)`.
-  **Matches the assumption.**
-- `save_state(name, ttl_seconds=None, ...)` saves a resumable training state.
-  **Matches the assumption.**
-- `save_weights_for_sampler(name, ttl_seconds=None, user_metadata=None)` returns
-  a future whose result has `.path`, `tinker://<run>/sampler_weights/<name>`.
-- **Correction:** `save_weights_and_get_sampling_client(name=None, ...,
-  kind="snapshot")` returns a future of a `SamplingClient`, not a path, and its
-  `name` argument is deprecated and ignored. The trainer uses
-  `save_weights_for_sampler` to get a loadable path.
-- `SamplingClient.sample(prompt: ModelInput, num_samples, sampling_params, ...)`
-  returns `APIFuture[SampleResponse]`. `APIFuture` has both `.result()` and
-  `__await__`. `sample_async` still exists but is deprecated in favour of
-  `await sampling_client.sample(...)`. **Matches the assumption.**
-- `SamplingParams(max_tokens=None, seed=None, stop=None, temperature=1,
-  top_k=-1, top_p=1)`. `stop` accepts a string, a list of strings or a list of
-  token ids, but not a mix. `max_tokens=None` means no explicit limit, so the
-  native transport always sets one.
-- `SampleResponse.sequences[i]` has `.tokens`, `.logprobs` and `.stop_reason`
-  (`"length"` or `"stop"`).
-- `Datum(model_input=ModelInput, loss_fn_inputs={"target_tokens", "weights"})`.
-  The loss name is `"cross_entropy"`.
+- `tinker/lib/public_interfaces/`: `service_client.py`, `sampling_client.py`,
+  `training_client.py`, and `api_future.py`.
+- `tinker/types/`.
+- `tinker/lib/base_url.py`.
+
+- **`ServiceClient`.**
+  - Signature: `ServiceClient(user_metadata=None, project_id=None, *,
+    display_name=None, base_url=None, api_key=None, ...)`.
+  - If you do not give `api_key`, it reads the `TINKER_API_KEY` environment
+    variable. If that variable is not set, it uses the stored credentials.
+  - The default base URL is
+    `https://tinker.thinkingmachines.dev/services/tinker-prod`.
+- **`create_lora_training_client`.** **Assumption: correct.**
+  - Signature: `create_lora_training_client(base_model, rank=32, seed=None,
+    train_mlp=True, train_attn=True, train_unembed=True, user_metadata=None,
+    optimizer=None)`.
+  - It returns a future. Call `.result()` to get the client.
+- **`create_sampling_client`.**
+  - Signature: `create_sampling_client(model_path=None, base_model=None, ...)`.
+  - It returns a future of a `SamplingClient`.
+  - `SamplingClient.get_base_model()` gives the base model of a checkpoint.
+- **`forward_backward`, `forward`, and `optim_step`.** **Assumption:
+  correct.**
+  - `forward_backward(data, loss_fn, loss_fn_config=None)` and `forward(...)`
+    return `APIFuture[ForwardBackwardOutput]`.
+  - `loss_fn_outputs[i]["logprobs"]` contains the log-probability of each
+    token.
+  - `optim_step(optim_params=None, *, adam_params=None)` takes
+    `AdamParams(learning_rate, beta1, beta2, eps, weight_decay, grad_clip_norm)`.
+- **`save_state`.** **Assumption: correct.**
+  `save_state(name, ttl_seconds=None, ...)` saves a training state that you can
+  continue later.
+- **`save_weights_for_sampler`.**
+  - Signature: `save_weights_for_sampler(name, ttl_seconds=None,
+    user_metadata=None)`.
+  - It returns a future. The result has `.path`, in the format
+    `tinker://<run>/sampler_weights/<name>`.
+- **`save_weights_and_get_sampling_client`.** **Assumption: incorrect.**
+  - It returns a future of a `SamplingClient`. It does not return a path.
+  - The SDK marks its `name` argument as deprecated, and the function ignores
+    it.
+  - Thus, the trainer uses `save_weights_for_sampler` to get a path that
+    `create_tinker_model` can load.
+- **`SamplingClient.sample`.** **Assumption: correct.**
+  - Signature: `sample(prompt: ModelInput, num_samples, sampling_params, ...)`.
+  - It returns `APIFuture[SampleResponse]`. `APIFuture` has `.result()` and
+    `__await__`.
+  - The SDK marks `sample_async` as deprecated. Use
+    `await sampling_client.sample(...)`.
+- **`SamplingParams`.**
+  - Fields: `max_tokens=None`, `seed=None`, `stop=None`, `temperature=1`,
+    `top_k=-1`, `top_p=1`.
+  - `stop` accepts a string, a list of strings, or a list of token IDs. It
+    does not accept a mixed list.
+  - `max_tokens=None` gives no explicit limit. Thus, the native transport
+    always sets a limit.
+- **`SampleResponse`.** Each item in `sequences` has `.tokens`, `.logprobs`,
+  and `.stop_reason`. The value of `stop_reason` is `"length"` or `"stop"`.
+- **`Datum`.** `Datum(model_input=ModelInput, loss_fn_inputs={"target_tokens",
+  "weights"})`. The name of the loss function is `"cross_entropy"`.
 
 ## Tinker OpenAI-compatible endpoint (beta)
 
-- Base URL: `https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1`,
-  as given on <https://tinker-docs.thinkingmachines.ai/compatible-apis/openai>.
-  It is the SDK's default base URL plus `/oai/api/v1`. The newer reference
-  page (`/tinker/reference/openai/overview/`) shows only `<base URL>`, so
-  camel-tinker lets `TINKER_OPENAI_BASE_URL` override it. **Matches the
-  assumption, with that caveat.**
-- Authentication: `Authorization: Bearer $TINKER_API_KEY`. **Matches.**
-- `model` is a sampler checkpoint path; `GET /models` lists up to 20 of your
-  models that have a sampler checkpoint. Whether plain base-model names are
-  accepted is not documented. **Unverified.**
-- Routes: `POST /chat/completions`, `POST /completions` and `GET /models`.
-  **Matches.**
-- **Correction:** tool calls are now documented. The chat-completions
-  reference lists `tools`, `tool_choice` (`none`, `auto`, `required` or a named
-  function), assistant `tool_calls` and tool `tool_call_id`, and refuses the
-  `developer` and `function` roles. That they work end to end is **unverified**:
-  it needs a key. `tests/test_live.py::test_openai_endpoint_passes_tool_calls_through`
-  checks it.
-- The chat template the server applies is not documented. The cookbook's Qwen3
-  renderer says it matches the Hugging Face template, which the endpoint is
-  said to use.
+- **Base URL.** **Assumption: correct, with one limit.**
+  - The URL is
+    `https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1`.
+  - Source: <https://tinker-docs.thinkingmachines.ai/compatible-apis/openai>.
+  - The URL is the default base URL of the SDK, plus `/oai/api/v1`.
+  - The newer reference page (`/tinker/reference/openai/overview/`) shows only
+    `<base URL>`. Thus, `TINKER_OPENAI_BASE_URL` can replace the default.
+- **Authentication.** **Assumption: correct.** The header is
+  `Authorization: Bearer $TINKER_API_KEY`.
+- **Model name.** The value of `model` is a sampler checkpoint path.
+  `GET /models` lists a maximum of 20 of your models that have a sampler
+  checkpoint.
+- **Base model names as `model`.** **Not verified.** The documentation does
+  not say if the endpoint accepts them.
+- **Routes.** **Assumption: correct.** The endpoint has
+  `POST /chat/completions`, `POST /completions`, and `GET /models`.
+- **Tool calls in the documentation.** **Assumption: incorrect.** The
+  documentation now describes tool calls:
+  - Request fields: `tools` and `tool_choice`. The values of `tool_choice` are
+    `none`, `auto`, `required`, or a named function.
+  - Assistant messages have `tool_calls`. Tool messages have `tool_call_id`.
+  - The endpoint refuses the `developer` and `function` roles.
+- **Tool calls on the live service.** **Not verified.** The test
+  `tests/test_live.py::test_openai_endpoint_passes_tool_calls_through`
+  examines this.
+- **Chat template.** The documentation does not identify the chat template of
+  the server. The tinker-cookbook Qwen3 renderer says that it agrees with the
+  Hugging Face template. Other sources say that the endpoint uses that
+  template.
 
 ## tinker-cookbook (0.8.2)
 
-`tinker_cookbook/renderers/{__init__,base,qwen3}.py`, `tinker_cookbook/model_info.py`,
-`tinker_cookbook/tokenizer_utils.py`, `tinker_cookbook/supervised/{common,data}.py`,
-`tinker_cookbook/recipes/sl_loop.py`, `tinker_cookbook/recipes/chat_sl/`.
+Files:
 
-- `renderers.get_renderer(name, tokenizer, image_processor=None,
-  model_name=None)` and `model_info.get_recommended_renderer_name(model_name)`.
-  Text-only recipes pass no image processor, even for VL-capable models.
-- `tokenizer_utils.get_tokenizer(model_name)` loads the Hugging Face tokenizer
-  (cached; Llama 3 is remapped to an ungated copy; Inkling uses tml-renderers).
-- `Renderer.build_generation_prompt(messages, role="assistant", prefill=None)`
-  returns a `ModelInput`.
-- `build_supervised_example(messages, train_on_what)` returns
-  `(ModelInput, weights)`. `build_supervised_examples(...)` splits a
-  conversation into one example per assistant turn for renderers without the
-  "extension property".
-- `parse_response(tokens)` returns `(Message, ParseTermination)`;
-  `ParseTermination` (`STOP_SEQUENCE`, `EOS`, `MALFORMED`) replaced an older
-  boolean. Tool calls come back as `ToolCall` and unparseable ones as
-  `UnparsedToolCall(raw_text, error)`.
-- `get_stop_sequences()` returns `list[int]` or `list[str]`.
-- `create_conversation_prefix_with_tools(tools, system_prompt)` merges tool
-  specs into the system message. Renderers without a tool format
-  (`role_colon`, `llama3`) raise `NotImplementedError`. Base (non-chat) models
-  are mapped to `role_colon`, so they cannot use tools.
-- `TrainOnWhat` has `LAST_ASSISTANT_MESSAGE`, `LAST_ASSISTANT_TURN`,
-  `ALL_ASSISTANT_MESSAGES`, `ALL_MESSAGES`, `ALL_TOKENS`,
-  `ALL_USER_AND_SYSTEM_MESSAGES` and `CUSTOMIZED`.
-- `supervised.common.datum_from_model_input_weights(model_input, weights,
-  max_length=None, reduction="none")` shifts to next-token targets; SFT recipes
-  use `reduction="mean"`. `compute_mean_nll(logprobs, weights)` gives the loss.
-- `recipes/sl_loop.py` is a flat loop: `forward_backward(batch,
-  "cross_entropy")`, then `optim_step(AdamParams(lr, beta1=0.9, beta2=0.95,
-  eps=1e-8))`, with linear learning-rate decay. camel-tinker follows the same
-  pattern. **Matches the assumption.**
+- `tinker_cookbook/renderers/`: `__init__.py`, `base.py`, and `qwen3.py`.
+- `tinker_cookbook/model_info.py` and `tinker_cookbook/tokenizer_utils.py`.
+- `tinker_cookbook/supervised/`: `common.py` and `data.py`.
+- `tinker_cookbook/recipes/sl_loop.py` and `tinker_cookbook/recipes/chat_sl/`.
 
-### Renderer drift found
+- **Renderer selection.**
+  - `renderers.get_renderer(name, tokenizer, image_processor=None,
+    model_name=None)` makes a renderer.
+  - `model_info.get_recommended_renderer_name(model_name)` gives the
+    recommended renderer.
+  - The text recipes give no image processor, also for models with vision
+    support.
+- **Tokenizer.** `tokenizer_utils.get_tokenizer(model_name)` loads the Hugging
+  Face tokenizer and keeps it in a cache. For Llama 3, it loads a copy that has
+  no access restriction. For Inkling, it uses tml-renderers.
+- **`build_generation_prompt`.** `Renderer.build_generation_prompt(messages,
+  role="assistant", prefill=None)` returns a `ModelInput`.
+- **Supervised examples.**
+  - `build_supervised_example(messages, train_on_what)` returns
+    `(ModelInput, weights)`.
+  - `build_supervised_examples(...)` makes one example for each assistant
+    turn. It does this for renderers that do not have the "extension
+    property".
+- **`parse_response`.**
+  - `parse_response(tokens)` returns `(Message, ParseTermination)`.
+  - The values of `ParseTermination` are `STOP_SEQUENCE`, `EOS`, and
+    `MALFORMED`. This type replaced an older boolean.
+  - A tool call is a `ToolCall`. A tool call that the renderer cannot parse is
+    an `UnparsedToolCall(raw_text, error)`.
+- **`get_stop_sequences`.** It returns `list[int]` or `list[str]`.
+- **Tools in the prompt.**
+  - `create_conversation_prefix_with_tools(tools, system_prompt)` puts the tool
+    specifications into the system message.
+  - Renderers without a tool format raise `NotImplementedError`. Examples:
+    `role_colon` and `llama3`.
+  - All base models (not chat models) use `role_colon`. Thus, base models
+    cannot use tools.
+- **`TrainOnWhat`.** The values are `LAST_ASSISTANT_MESSAGE`,
+  `LAST_ASSISTANT_TURN`, `ALL_ASSISTANT_MESSAGES`, `ALL_MESSAGES`,
+  `ALL_TOKENS`, `ALL_USER_AND_SYSTEM_MESSAGES`, and `CUSTOMIZED`.
+- **Datums and loss.**
+  - `supervised.common.datum_from_model_input_weights(model_input, weights,
+    max_length=None, reduction="none")` moves the targets by one token for
+    next-token prediction.
+  - The supervised recipes use `reduction="mean"`.
+  - `compute_mean_nll(logprobs, weights)` calculates the loss.
+- **`recipes/sl_loop.py`.** **Assumption: correct.**
+  - The loop calls `forward_backward(batch, "cross_entropy")`.
+  - Then it calls `optim_step(AdamParams(lr, beta1=0.9, beta2=0.95,
+    eps=1e-8))`.
+  - The learning rate decreases linearly.
+  - camel-tinker uses the same pattern.
 
-For an assistant turn with reasoning, no text and a tool call, the Hugging Face
-Qwen3 template (checked with `Qwen/Qwen3-8B` and
-`transformers.apply_chat_template`) produces:
+### Renderer difference
+
+We found a difference between two renderers. It occurs for an assistant turn
+that has reasoning, no text, and a tool call.
+
+The Hugging Face Qwen3 template gives this text. We examined it with
+`Qwen/Qwen3-8B` and `transformers.apply_chat_template`.
 
     <think>\nI should call add.\n</think>\n\n<tool_call>...
 
-tinker-cookbook 0.8.2's `Qwen3Renderer.build_supervised_example` produces one
-more newline:
+`Qwen3Renderer.build_supervised_example` in tinker-cookbook 0.8.2 gives one
+newline more:
 
     <think>\nI should call add.\n</think>\n\n\n<tool_call>...
 
-Its `has_text` check counts the framed think block as text. Re-rendering such a
-turn for training teaches a newline the model never produced. camel-tinker
-avoids this by training on the token ids the native transport sampled. The
-`openai` transport returns only text, so its data is re-rendered and is
-affected. `tests/test_rendering.py` keeps an xfail test that turns into a pass
-when upstream fixes it.
+The cause: its `has_text` check counts the think block as text.
+
+The effect: if training renders such a turn again from text, the model learns
+a newline that it did not write.
+
+How camel-tinker prevents the effect:
+
+- The native transport records the sampled token IDs. Training uses these
+  tokens. Thus, the native transport is not affected.
+- The `openai` transport returns only text. Thus, training renders its turns
+  again, and the difference affects them.
+- `tests/test_rendering.py` contains an xfail test for this difference. When
+  tinker-cookbook corrects the renderer, this test passes.
 
 ## Other references
 
-- microsoft/agent-lightning: its `examples/` folder on `main` has no Tinker
-  example; the README only links two blog posts about Tinker (not read). No
-  code was taken from it. The README also links a vLLM post titled "No More
-  Retokenization Drift", which names the problem that training on sampled
-  token ids avoids here.
-- SakanaAI/mass was not consulted.
+- **microsoft/agent-lightning.**
+  - The `examples/` folder on `main` contains no Tinker example.
+  - The README gives links to two blog posts about Tinker. We did not read
+    them.
+  - We did not copy code from this repository.
+  - The README also gives a link to a vLLM post with the title "No More
+    Retokenization Drift". That title names the problem that the sampled token
+    IDs prevent in camel-tinker.
+- **SakanaAI/mass.** We did not use this repository.

@@ -1,40 +1,51 @@
 # Changelog
 
-All notable changes to this project are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+This file records all important changes to this project. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project uses
 [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-First version, 0.1.0.
+This is the first version, 0.1.0.
 
 ### Added
 
-- `create_tinker_model`: a CAMEL model backend for a Tinker base model or
-  `tinker://` checkpoint, over two transports. `"native"` samples with the
-  Tinker SDK and renders with the tinker-cookbook renderer. `"openai"` uses
-  Tinker's OpenAI-compatible endpoint.
-- `TinkerChatClient` and `AsyncTinkerChatClient`: OpenAI-client-shaped
-  wrappers around Tinker's `SamplingClient`. They parse tool calls into
-  OpenAI `tool_calls`, keep unparseable calls as text, and return the sampled
-  token ids with each completion.
-- `TrajectoryRecorder`: JSONL recording of every chat completion, with run and
-  agent tagging that is safe across threads and asyncio tasks.
-- `build_conversations`: one training conversation per agent per run from
-  recorded calls. Tool calls and results are kept, reasoning and sampled tokens
-  are restored, and an optional message transform runs before training.
-- `train` and `TrainConfig`: LoRA fine-tuning on Tinker with loss on assistant
-  tokens only, a validation split, a hard cap on training tokens and a dry run.
-  It returns a sampler checkpoint path.
-- `examples/minimal_loop.py`: run, record, train, reload and ask.
-- Offline tests with fake Tinker and OpenAI clients, including a test that
-  training examples match inference prompts token for token. Live tests run
-  behind `--run-live`.
-- `docs/api-notes.md`: the dependency APIs this package relies on, as verified.
+- `create_tinker_model`. This function gives a CAMEL model backend for a
+  Tinker base model or a `tinker://` checkpoint. It has two transports:
+  - `"native"` samples with the Tinker SDK and renders with the tinker-cookbook
+    renderer.
+  - `"openai"` uses the Tinker OpenAI-compatible endpoint.
+- `TinkerChatClient` and `AsyncTinkerChatClient`. These clients have the shape
+  of an OpenAI client and use the Tinker `SamplingClient`.
+  - They parse tool calls into OpenAI `tool_calls`.
+  - They keep a tool call that they cannot parse as text.
+  - They return the sampled token IDs with each completion.
+- `TrajectoryRecorder`. It records each chat completion to a JSONL file. It
+  tags each record with a run and an agent. It is safe in threads and asyncio
+  tasks.
+- `build_conversations`. It makes one training conversation for each agent in
+  each run.
+  - It keeps tool calls and tool results.
+  - It gets back the reasoning and the sampled tokens.
+  - An optional transform can change the messages before training.
+- `train` and `TrainConfig`. They train a LoRA adapter on Tinker.
+  - The loss applies only to assistant tokens.
+  - They support a validation split, a hard limit on training tokens, and a
+    dry run.
+  - `train` gives a sampler checkpoint path.
+- `examples/minimal_loop.py`. It runs, records, trains, loads the checkpoint,
+  and asks one question.
+- Offline tests with fake Tinker clients and a fake OpenAI client. One test
+  makes sure that the training examples and the inference prompts are the same,
+  token by token.
+- Live tests. They run only with `--run-live`.
+- `docs/api-notes.md`. It lists the dependency APIs that camel-tinker uses, as
+  we verified them.
 
 ### Known issues
 
-- camel-ai 0.2.90 needs `mcp<2` to import (pinned in `constraints.txt`).
-- tinker-cookbook 0.8.2's Qwen3 renderer adds a newline before a tool call
-  that follows reasoning. Data recorded over the `"openai"` transport is
-  re-rendered and affected; the native transport is not.
+- camel-ai 0.2.90 needs `mcp<2` to import. `constraints.txt` contains this pin.
+- The tinker-cookbook 0.8.2 Qwen3 renderer adds a newline before a tool call
+  that follows reasoning. Training renders the data from the `"openai"`
+  transport again, so this newline affects that data. The native transport is
+  not affected.
