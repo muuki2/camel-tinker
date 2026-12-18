@@ -1,11 +1,15 @@
 import asyncio
 import json
+import logging
 import threading
 from pathlib import Path
 
 import pytest
+from camel.agents import ChatAgent
+from camel.toolkits import FunctionTool
 from pydantic import BaseModel
 
+from camel_tinker.backend import create_tinker_model
 from camel_tinker.native import TinkerChatClient
 from camel_tinker.recorder import (
     DEFAULT_AGENT_ID,
@@ -15,6 +19,7 @@ from camel_tinker.recorder import (
     TrajectoryRecorder,
 )
 
+from .agent_helpers import NATIVE_FINAL, NATIVE_TOOL_CALL, QUESTION, SYSTEM_PROMPT, add
 from .fakes import FakeSamplingClient, ScriptedOpenAI, decode, fake_renderer
 
 ADD_TOOL = {
@@ -241,3 +246,66 @@ def test_two_recorders_on_one_file_share_a_lock(tmp_path: Path) -> None:
     path = tmp_path / "t.jsonl"
     a, b = TrajectoryRecorder(path), TrajectoryRecorder(str(path))
     assert a._lock is b._lock
+
+
+def test_n_choices_are_recorded_as_alternatives(tmp_path: Path) -> None:
+    texts = ["A.<|im_end|>", "B.<|im_end|>"]
+    native = TinkerChatClient(
+        FakeSamplingClient(texts),
+        fake_renderer("qwen3_instruct"),
+        model_name="m",
+        base_model="fake/qwen3",
+        renderer_name="qwen3_instruct",
+    )
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    recorder.wrap(native).chat.completions.create(messages=MESSAGES, n=2)
+    (record,) = read(recorder.path)
+    assert record["num_choices"] == 2
+    assert record["response"]["content"] == "A."
+    (alternative,) = record["alternatives"]
+    assert alternative["response"]["content"] == "B."
+    assert alternative["finish_reason"] == "stop"
+    assert decode(alternative["tinker"]["completion_token_ids"]) == texts[1]
+
+
+def test_single_choice_records_have_no_alternatives(tmp_path: Path) -> None:
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    recorder.wrap(ScriptedOpenAI([echo])).chat.completions.create(messages=MESSAGES)
+    assert read(recorder.path)[0]["alternatives"] is None
+
+
+def test_tags_do_not_reach_camel_step_timeout_threads(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """CAMEL runs step() in its own thread when step_timeout is set."""
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl", run_id="run-0")
+
+    def model(agent_id: str | None):
+        return create_tinker_model(
+            "fake/qwen3",
+            base_model="fake/qwen3",
+            renderer_name="qwen3",
+            renderer=fake_renderer("qwen3"),
+            sampling_client=FakeSamplingClient([NATIVE_TOOL_CALL, NATIVE_FINAL]),
+            recorder=recorder,
+            agent_id=agent_id,
+        )
+
+    def agent(backend):
+        return ChatAgent(
+            system_message=SYSTEM_PROMPT,
+            model=backend,
+            tools=[FunctionTool(add)],
+            step_timeout=60,
+        )
+
+    with caplog.at_level(logging.WARNING), recorder.tag(agent_id="solver"):
+        agent(model(None)).step(QUESTION)
+    assert {r["agent_id"] for r in read(recorder.path)} == {DEFAULT_AGENT_ID}
+    assert "without a tag although tags are in use" in caplog.text
+
+    # A fixed agent id works in any thread.
+    recorder.new_run("run-1")
+    agent(model("solver")).step(QUESTION)
+    later = [r for r in read(recorder.path) if r["run_id"] == "run-1"]
+    assert {r["agent_id"] for r in later} == {"solver"}

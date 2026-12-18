@@ -11,9 +11,11 @@ responses that produced them, which restores what CAMEL leaves out when it sends
 history back to the model (the model's reasoning) and attaches the sampled token
 ids recorded by the native transport. Assistant turns that no recorded response
 produced (for example text a caller wrote into an agent's memory) are kept as
-context but marked ``"trainable": False``. If an agent's history is reset or
-truncated within a run, its calls no longer extend each other; each unbroken
-stretch then becomes its own conversation.
+context but marked ``"trainable": False``. So are truncated outputs and outputs
+the native transport could not parse, unless asked otherwise. If an agent's
+history is reset or truncated within a run, its calls no longer extend each
+other; each unbroken stretch then becomes its own conversation. A call with
+``n > 1`` choices adds no final turn, because CAMEL lets the caller pick one.
 """
 
 from __future__ import annotations
@@ -106,18 +108,29 @@ class Conversation:
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read JSON objects, one per line.
+
+    An incomplete last line, as a killed writer leaves it, is skipped with a
+    warning. Invalid JSON anywhere else is an error.
+    """
     rows: list[dict[str, Any]] = []
     with path.open(encoding="utf-8") as handle:
-        for number, line in enumerate(handle, start=1):
-            if not line.strip():
+        lines = handle.readlines()
+    last = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
+    for index, line in enumerate(lines):
+        number = index + 1
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            if index == last:
+                logger.warning("%s:%d: skipped an incomplete last line (%s)", path, number, exc)
                 continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"{path}:{number}: invalid JSON: {exc}") from exc
-            if not isinstance(row, dict):
-                raise ValueError(f"{path}:{number}: expected a JSON object")
-            rows.append(row)
+            raise ValueError(f"{path}:{number}: invalid JSON: {exc}") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}:{number}: expected a JSON object")
+        rows.append(row)
     return rows
 
 
@@ -137,7 +150,7 @@ def load_records(paths: PathLike | Iterable[PathLike]) -> list[dict[str, Any]]:
         The records, in file order.
 
     Raises:
-        ValueError: If a line is not a JSON object.
+        ValueError: If a line other than the last is not a JSON object.
     """
     records: list[dict[str, Any]] = []
     for path in _paths(paths):
@@ -168,16 +181,61 @@ def _message_signature(message: Mapping[str, Any]) -> tuple[Any, ...]:
     return (role, (text or "").strip(), message.get("tool_call_id"))
 
 
+@dataclass(frozen=True)
+class _Output:
+    """One model output of a recorded call: a choice with its sampling details."""
+
+    message: Mapping[str, Any]
+    finish_reason: str | None
+    tinker: Mapping[str, Any] | None
+
+
+def _outputs(record: Mapping[str, Any]) -> list[_Output]:
+    """All choices of a recorded call; more than one only for ``n > 1``."""
+    choices = [record, *(record.get("alternatives") or [])]
+    return [
+        _Output(c["response"], c.get("finish_reason"), c.get("tinker"))
+        for c in choices
+        if c.get("response")
+    ]
+
+
 def _extends(previous: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
-    """Whether ``record``'s request continues the conversation of ``previous``."""
+    """Whether ``record``'s request continues the conversation of ``previous``.
+
+    The request must repeat the previous request and add to it. If the first added
+    message is an assistant message, it must be an output of the previous call.
+    An identical request is a new sample, not a continuation.
+    """
     if (previous.get("tools") or None) != (record.get("tools") or None):
         return False
     before, after = previous.get("messages") or [], record.get("messages") or []
-    if len(after) < len(before):
+    if len(after) <= len(before):
         return False
-    return all(
-        _message_signature(a) == _message_signature(b) for a, b in zip(before, after, strict=False)
-    )
+    prefix = after[: len(before)]
+    if not all(
+        _message_signature(a) == _message_signature(b) for a, b in zip(before, prefix, strict=True)
+    ):
+        return False
+    following = after[len(before)]
+    if following.get("role") == "assistant":
+        produced = {
+            _message_signature(o.message) for o in _outputs(previous) if _has_output(o.message)
+        }
+        if produced and _message_signature(following) not in produced:
+            return False
+    return True
+
+
+def _is_malformed(output: _Output) -> bool:
+    """Whether the native transport saw a malformed output (not a truncated one)."""
+    sampled = output.tinker
+    if not sampled:
+        return False
+    if sampled.get("unparsed_tool_calls"):
+        return True
+    termination = sampled.get("termination")
+    return termination not in ("stop_sequence", "eos") and output.finish_reason != "length"
 
 
 def _clean_message(message: Mapping[str, Any]) -> OpenAIMessage:
@@ -221,18 +279,25 @@ def _has_output(message: Mapping[str, Any] | None) -> bool:
 
 
 def _annotate(
-    message: OpenAIMessage, record: Mapping[str, Any] | None, *, include_truncated: bool
+    message: OpenAIMessage,
+    output: _Output | None,
+    *,
+    include_truncated: bool,
+    include_malformed: bool,
 ) -> None:
     """Attach what the record knows about how ``message`` was produced."""
-    if record is None:
+    if output is None:
         message[TRAINABLE_KEY] = False
         return
-    response = _clean_message(record["response"])
+    response = _clean_message(output.message)
     if response.get("reasoning_content") and not message.get("reasoning_content"):
         message["reasoning_content"] = response["reasoning_content"]
-    truncated = record.get("finish_reason") == "length"
-    message[TRAINABLE_KEY] = include_truncated or not truncated
-    sampled = record.get("tinker") or {}
+    truncated = output.finish_reason == "length"
+    malformed = _is_malformed(output)
+    message[TRAINABLE_KEY] = (include_truncated or not truncated) and (
+        include_malformed or not malformed
+    )
+    sampled = output.tinker or {}
     token_ids = sampled.get("completion_token_ids")
     if token_ids:
         message[SAMPLED_KEY] = {
@@ -244,28 +309,38 @@ def _annotate(
 
 
 def _episode_to_conversation(
-    episode: Sequence[Mapping[str, Any]], *, include_truncated: bool
+    episode: Sequence[Mapping[str, Any]], *, include_truncated: bool, include_malformed: bool
 ) -> Conversation:
     last = episode[-1]
     messages = [_clean_message(m) for m in last.get("messages") or []]
+    flags = {"include_truncated": include_truncated, "include_malformed": include_malformed}
 
-    produced: dict[str, deque[Mapping[str, Any]]] = defaultdict(deque)
+    produced: dict[str, deque[_Output]] = defaultdict(deque)
     for record in episode[:-1]:
-        produced[assistant_signature(record["response"])].append(record)
+        for output in _outputs(record):
+            produced[assistant_signature(output.message)].append(output)
     for message in messages:
         if message["role"] == "assistant":
             queue = produced.get(assistant_signature(message))
-            producer = queue.popleft() if queue else None
-            _annotate(message, producer, include_truncated=include_truncated)
+            _annotate(message, queue.popleft() if queue else None, **flags)
 
-    if _has_output(last.get("response")):
+    if int(last.get("num_choices") or 1) > 1:
+        # CAMEL adds no choice of an n > 1 call to the history; the caller picks one.
+        # The pick is unknown here, so no final turn is guessed.
+        logger.info(
+            "run %r agent %r: the last call returned %d choices; no final turn is added",
+            last.get("run_id"),
+            last.get("agent_id"),
+            last.get("num_choices"),
+        )
+    elif _has_output(last.get("response")):
         final = _clean_message(last["response"])
-        _annotate(final, last, include_truncated=include_truncated)
+        _annotate(final, _outputs(last)[0], **flags)
         messages.append(final)
 
     unused = sum(len(queue) for queue in produced.values())
     if unused:
-        logger.debug("%d recorded responses are not part of the final conversation", unused)
+        logger.info("%d recorded outputs are not part of the final conversation", unused)
 
     return Conversation(
         run_id=str(last["run_id"]),
@@ -289,18 +364,22 @@ def build_conversations(
     agent_ids: Iterable[str] | None = None,
     run_ids: Iterable[str] | None = None,
     include_truncated: bool = False,
+    include_malformed: bool = False,
 ) -> list[Conversation]:
     """Build one training conversation per agent per run from recorded calls.
 
     Args:
         source: JSONL path(s) written by the recorder, or already loaded records.
+            A record that occurs more than once (same ``record_id``) counts once.
         transform: Called with a deep copy of each conversation's messages; its
             return value replaces them. Use it to edit messages before training,
             for example to remove text from system prompts.
-        agent_ids: Keep only these agents.
-        run_ids: Keep only these runs.
+        agent_ids: Keep only these agents. A single string is one agent id.
+        run_ids: Keep only these runs. A single string is one run id.
         include_truncated: Train on responses cut off by the token limit
             (``finish_reason == "length"``). Off by default.
+        include_malformed: Train on outputs that the native transport could not
+            parse cleanly, for example tool calls with invalid JSON. Off by default.
 
     Returns:
         Conversations ordered by first appearance in the records. Conversations
@@ -323,11 +402,22 @@ def build_conversations(
         else:
             records = list(load_records(items))  # type: ignore[arg-type]
 
+    if isinstance(agent_ids, str):
+        agent_ids = [agent_ids]
+    if isinstance(run_ids, str):
+        run_ids = [run_ids]
     agents = set(agent_ids) if agent_ids is not None else None
     runs = set(run_ids) if run_ids is not None else None
     groups: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
-    skipped_errors = 0
+    skipped_errors = duplicates = 0
+    seen: set[str] = set()
     for record in records:
+        record_id = record.get("record_id")
+        if isinstance(record_id, str):
+            if record_id in seen:
+                duplicates += 1
+                continue
+            seen.add(record_id)
         if record.get("error") is not None or not record.get("response"):
             skipped_errors += 1
             continue
@@ -339,6 +429,8 @@ def build_conversations(
         groups[key].append(record)
     if skipped_errors:
         logger.info("skipped %d failed calls", skipped_errors)
+    if duplicates:
+        logger.info("skipped %d duplicate records", duplicates)
 
     conversations: list[Conversation] = []
     for (run_id, agent_id), group in groups.items():
@@ -358,7 +450,9 @@ def build_conversations(
                 len(episodes),
             )
         for episode in episodes:
-            conversation = _episode_to_conversation(episode, include_truncated=include_truncated)
+            conversation = _episode_to_conversation(
+                episode, include_truncated=include_truncated, include_malformed=include_malformed
+            )
             if transform is not None:
                 edited = transform(copy.deepcopy(conversation.messages))
                 if not isinstance(edited, list) or not all(isinstance(m, dict) for m in edited):

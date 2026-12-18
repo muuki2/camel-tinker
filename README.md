@@ -189,8 +189,11 @@ Each model call adds one record to the file. A record has these fields:
 - `messages`, `tools`, `params`: the request.
 - `response`: the response message, with `tool_calls` and `reasoning_content`.
 - `finish_reason`, `usage`, `latency_s`, `error`: the result of the call.
-- `tinker`: the sampled token IDs (`completion_token_ids`), the renderer, and
-  the base model. Only the native transport fills this field.
+- `tinker`: the sampled token IDs (`completion_token_ids`), the renderer, the
+  base model, and the number of tool calls that the renderer could not parse.
+  Only the native transport fills this field.
+- `alternatives`: the other choices of a request with `n > 1`. Each item has
+  `response`, `finish_reason`, and `tinker`. For `n = 1`, the value is `null`.
 
 ### Identify the agents
 
@@ -209,6 +212,11 @@ These rules apply:
 - A tag is a context variable. An asyncio task that starts in the `with` block
   gets the tag. A new thread does not get the tag. Thus, set the tag in the
   thread.
+- If you set `ChatAgent(step_timeout=...)`, CAMEL runs each step in a new
+  thread. No tag gets to this thread. For these agents, use method 1, and use
+  `recorder.new_run()` for the run IDs.
+- If tags are in use and a call arrives without a tag, the recorder logs a
+  warning one time.
 - `recorder.new_run()` starts a new default run ID. `recorder.tag(run_id=...)`
   sets a run ID for one block.
 - A lock for each file prevents mixed lines. Thus, you can use one recorder in
@@ -231,9 +239,14 @@ conversations = build_conversations("runs/t.jsonl", transform=strip_hint)
 
 - It makes one conversation for each agent in each run. It keeps the tool calls
   and the tool results.
+- A request continues a conversation only if it contains the previous request
+  and adds to it. The first added assistant message must be an output of the
+  previous request.
 - The history of an agent can be reset or cut in a run. The tools of an agent
   can also change. In these cases, `build_conversations` makes one conversation
   for each continuous part, and it logs a warning.
+- Two identical requests are two different samples. For example, if you ask a
+  new agent the same question three times, you get three conversations.
 - CAMEL does not send the reasoning of an assistant back to the model.
   `build_conversations` gets the reasoning from the recorded responses. It also
   attaches the sampled token IDs.
@@ -242,10 +255,21 @@ conversations = build_conversations("runs/t.jsonl", transform=strip_hint)
   these turns as context and sets `"trainable": False` on them.
 - If a response stopped at `max_tokens`, `train` does not use it. To use it,
   set `include_truncated=True`.
+- If the native transport could not parse a response, `train` does not use it.
+  An example is a tool call with invalid JSON. To use these responses, set
+  `include_malformed=True`.
+- For a request with `n > 1`, CAMEL puts no choice into the history. Your
+  program selects one choice. `build_conversations` finds the selected choice in
+  the next request and trains on it. If no request follows, it adds no turn.
 - `transform` gets a deep copy of the messages of each conversation. It must
   return the messages for training.
 - If `transform` changes a turn that has sampled token IDs, the trainer renders
   that turn again from text. The trainer also logs a warning.
+- If the same record occurs more than one time, for example in two files,
+  `build_conversations` uses it one time.
+- If the last line of a file is incomplete, `build_conversations` ignores it
+  and logs a warning. This occurs if a process stops during a write. An invalid
+  line at a different position causes an error.
 - `save_conversations` writes conversations to a JSONL file.
   `load_conversations` reads them.
 
@@ -318,8 +342,8 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
   for each message.
 - **Training is synchronous.** `train` blocks until it is complete. You cannot
   continue a run that stopped.
-- **The recorder keeps only the first choice.** If a request has `n > 1`, the
-  record contains only the first choice.
+- **The `"openai"` transport gives no parse data.** The checks for malformed
+  responses apply only to the native transport.
 
 ## Development
 

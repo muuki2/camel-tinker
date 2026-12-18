@@ -154,14 +154,16 @@ class _NativeEngine:
         )
         return _PreparedRequest(prompt=prompt, num_samples=num_samples, params=params)
 
-    def _parse(self, tokens: list[int]) -> tuple[dict[str, Any], ParseTermination | None]:
+    def _parse(self, tokens: list[int]) -> tuple[dict[str, Any], ParseTermination | None, int]:
+        """Parse sampled tokens; also return the number of unparseable tool calls."""
         try:
             message, termination = self.renderer.parse_response(tokens)
         except RendererError as exc:
             logger.warning("renderer could not parse a response (%s); returning raw text", exc)
             text = str(self.renderer.tokenizer.decode(tokens))
-            return {"role": "assistant", "content": text}, None
-        return renderer_message_to_openai(message), termination
+            return {"role": "assistant", "content": text}, None, 0
+        unparsed = len(message.get("unparsed_tool_calls", []))
+        return renderer_message_to_openai(message), termination, unparsed
 
     def to_completion(self, prepared: _PreparedRequest, response: Any) -> ChatCompletion:
         choices: list[dict[str, Any]] = []
@@ -170,18 +172,20 @@ class _NativeEngine:
         for index, sequence in enumerate(response.sequences):
             tokens = [int(t) for t in sequence.tokens]
             completion_tokens += len(tokens)
-            message, termination = self._parse(tokens)
+            message, termination, unparsed = self._parse(tokens)
             if message.get("tool_calls"):
                 finish_reason = "tool_calls"
-            elif termination is not None and not termination.is_clean:
-                finish_reason = "length" if sequence.stop_reason == "length" else "stop"
+            elif sequence.stop_reason == "length":
+                finish_reason = "length"
             else:
                 finish_reason = "stop"
             choices.append({"index": index, "message": message, "finish_reason": finish_reason})
             token_records.append(
                 {
                     "token_ids": tokens,
+                    # None: the renderer raised while parsing.
                     "termination": None if termination is None else str(termination),
+                    "unparsed_tool_calls": unparsed,
                 }
             )
 

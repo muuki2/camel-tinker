@@ -142,6 +142,7 @@ def test_malformed_tool_calls_become_text_not_tool_calls(text: str) -> None:
     assert choice.finish_reason == "stop"
     # Nothing the model wrote is lost: the raw call text stays in the content.
     assert '"name": "add"' in (choice.message.content or "")
+    assert completion.model_dump()["tinker"]["choices"][0]["unparsed_tool_calls"] == 1
 
 
 def test_valid_and_invalid_calls_in_one_response() -> None:
@@ -220,3 +221,10 @@ def test_async_client_parses_tool_calls() -> None:
     (call,) = completion.choices[0].message.tool_calls or []
     assert call.function.name == "add"
     assert len(sampler.calls) == 1
+
+
+def test_unparseable_truncated_response_reports_length() -> None:
+    client, _ = make_client(["a<|im_end|>b<|im_end|>"], stop_reason="length")
+    completion = client.chat.completions.create(messages=MESSAGES)
+    assert completion.choices[0].finish_reason == "length"
+    assert completion.model_dump()["tinker"]["choices"][0]["termination"] is None

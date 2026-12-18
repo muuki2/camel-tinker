@@ -11,7 +11,10 @@ Several agents usually share one model in a run. Tell their calls apart either b
 giving each agent its own backend with a fixed ``agent_id``, or by running each
 agent inside ``with recorder.tag(agent_id=...)``. The tag is a context variable:
 it follows asyncio tasks created inside the block, but a new thread starts without
-it, so set the tag inside the thread (or use a fixed ``agent_id``).
+it. Set the tag inside threads you start. CAMEL itself starts a thread for
+``ChatAgent(step_timeout=...)``, which no tag reaches: give such agents a fixed
+``agent_id`` and mark runs with :meth:`TrajectoryRecorder.new_run`. The recorder
+logs a warning the first time an untagged call arrives while tags are in use.
 
 Writes are serialized by a lock per file, so one recorder (or several pointing at
 the same file) can be used from many threads and asyncio tasks at once. Separate
@@ -24,6 +27,7 @@ import contextlib
 import contextvars
 import itertools
 import json
+import logging
 import os
 import threading
 import time
@@ -45,6 +49,8 @@ __all__ = [
 
 RECORD_SCHEMA_VERSION = 1
 """Version of the JSONL record layout; bumped on incompatible changes."""
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_AGENT_ID = "default"
 """Agent id recorded when a call has neither a fixed agent id nor a tag."""
@@ -77,30 +83,55 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
-def _response_fields(response: Any) -> dict[str, Any]:
-    """Extract the recorded fields from a ChatCompletion (or a dict shaped like one)."""
-    dump = _jsonable(response)
-    if not isinstance(dump, dict):
-        return {"response": None, "finish_reason": None, "usage": None, "num_choices": 0}
-    choices = dump.get("choices") or []
-    first = choices[0] if choices else {}
+def _choice_fields(
+    choice: Mapping[str, Any], extra: Mapping[str, Any] | None, index: int
+) -> dict[str, Any]:
+    """The recorded fields of one choice: message, finish reason, sampled tokens."""
     fields: dict[str, Any] = {
-        "response": first.get("message"),
-        "finish_reason": first.get("finish_reason"),
-        "usage": dump.get("usage"),
-        "num_choices": len(choices),
+        "response": choice.get("message"),
+        "finish_reason": choice.get("finish_reason"),
         "tinker": None,
     }
-    extra = dump.get("tinker")
-    if isinstance(extra, dict):
-        sampled = (extra.get("choices") or [{}])[0]
+    if extra is not None:
+        sampled_choices = extra.get("choices") or []
+        sampled = sampled_choices[index] if index < len(sampled_choices) else {}
         fields["tinker"] = {
             "base_model": extra.get("base_model"),
             "renderer": extra.get("renderer"),
             "prompt_token_count": extra.get("prompt_token_count"),
             "completion_token_ids": sampled.get("token_ids"),
             "termination": sampled.get("termination"),
+            "unparsed_tool_calls": sampled.get("unparsed_tool_calls", 0),
         }
+    return fields
+
+
+def _response_fields(response: Any) -> dict[str, Any]:
+    """Extract the recorded fields from a ChatCompletion (or a dict shaped like one).
+
+    The first choice fills ``response``, ``finish_reason`` and ``tinker``. Further
+    choices (``n > 1``) go to ``alternatives``, each with the same three fields.
+    """
+    dump = _jsonable(response)
+    if not isinstance(dump, dict):
+        return {
+            "response": None,
+            "finish_reason": None,
+            "usage": None,
+            "num_choices": 0,
+            "tinker": None,
+            "alternatives": None,
+        }
+    choices = [c for c in dump.get("choices") or [] if isinstance(c, dict)]
+    extra = dump.get("tinker") if isinstance(dump.get("tinker"), dict) else None
+    fields = _choice_fields(choices[0] if choices else {}, extra, 0)
+    fields["usage"] = dump.get("usage")
+    fields["num_choices"] = len(choices)
+    fields["alternatives"] = (
+        [_choice_fields(choice, extra, i) for i, choice in enumerate(choices) if i > 0]
+        if len(choices) > 1
+        else None
+    )
     return fields
 
 
@@ -130,6 +161,8 @@ class TrajectoryRecorder:
         )
         self._seq = itertools.count()
         self._lock = _lock_for(self.path)
+        self._tags_used = False
+        self._warned_untagged = False
 
     @property
     def run_id(self) -> str:
@@ -159,6 +192,7 @@ class TrajectoryRecorder:
             agent_id: Agent id for calls in the block.
             run_id: Run id for calls in the block.
         """
+        self._tags_used = True
         agent_token = self._agent_tag.set(agent_id) if agent_id is not None else None
         run_token = self._run_tag.set(run_id) if run_id is not None else None
         try:
@@ -222,11 +256,26 @@ class TrajectoryRecorder:
             for key, value in kwargs.items()
             if key not in ("messages", "tools") and key not in _UNRECORDED_FIELDS
         }
+        tagged_agent = self._agent_tag.get()
+        if (
+            self._tags_used
+            and agent_id is None
+            and tagged_agent is None
+            and self._run_tag.get() is None
+            and not self._warned_untagged
+        ):
+            self._warned_untagged = True
+            logger.warning(
+                "a call reached the recorder without a tag although tags are in use. "
+                "Tags do not reach threads that start without the caller's context, "
+                "for example the thread of ChatAgent(step_timeout=...). For these agents, "
+                "give the backend a fixed agent_id and use recorder.new_run()."
+            )
         entry: dict[str, Any] = {
             "schema_version": RECORD_SCHEMA_VERSION,
             "record_id": uuid.uuid4().hex,
             "run_id": self.run_id,
-            "agent_id": agent_id or self._agent_tag.get() or DEFAULT_AGENT_ID,
+            "agent_id": agent_id or tagged_agent or DEFAULT_AGENT_ID,
             "timestamp": datetime.fromtimestamp(started, tz=UTC).isoformat(),
             "transport": transport,
             "method": method,
@@ -240,7 +289,7 @@ class TrajectoryRecorder:
         if error is None:
             entry.update(_response_fields(response))
         else:
-            entry.update(response=None, finish_reason=None, usage=None, num_choices=0, tinker=None)
+            entry.update(_response_fields(None))
             entry["error"] = {"type": type(error).__name__, "message": str(error)}
         self.write(entry)
 

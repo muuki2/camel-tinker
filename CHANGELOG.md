@@ -20,13 +20,18 @@ This is the first version, 0.1.0.
   - They parse tool calls into OpenAI `tool_calls`.
   - They keep a tool call that they cannot parse as text.
   - They return the sampled token IDs with each completion.
-- `TrajectoryRecorder`. It records each chat completion to a JSONL file. It
-  tags each record with a run and an agent. It is safe in threads and asyncio
-  tasks.
+- `TrajectoryRecorder`. It records each chat completion to a JSONL file.
+  - It tags each record with a run and an agent.
+  - It is safe in threads and asyncio tasks.
+  - It records all choices of a request with `n > 1`.
+  - It logs a warning if tags are in use and a call arrives without a tag.
 - `build_conversations`. It makes one training conversation for each agent in
   each run.
   - It keeps tool calls and tool results.
   - It gets back the reasoning and the sampled tokens.
+  - It keeps identical requests as separate samples.
+  - By default, it does not train on truncated or malformed responses.
+  - It uses each record one time, and it ignores an incomplete last line.
   - An optional transform can change the messages before training.
 - `train` and `TrainConfig`. They train a LoRA adapter on Tinker.
   - The loss applies only to assistant tokens.
@@ -45,6 +50,8 @@ This is the first version, 0.1.0.
 ### Known issues
 
 - camel-ai 0.2.90 needs `mcp<2` to import. `constraints.txt` contains this pin.
+- Tags do not get to the thread that CAMEL starts for
+  `ChatAgent(step_timeout=...)`. Use a fixed agent ID for these agents.
 - The tinker-cookbook 0.8.2 Qwen3 renderer adds a newline before a tool call
   that follows reasoning. Training renders the data from the `"openai"`
   transport again, so this newline affects that data. The native transport is

@@ -250,6 +250,117 @@ def test_save_and_load_round_trip(recorder: TrajectoryRecorder, tmp_path: Path) 
 
 def test_invalid_jsonl_reports_the_line(tmp_path: Path) -> None:
     path = tmp_path / "bad.jsonl"
-    path.write_text('{"ok": 1}\n\nnot json\n', encoding="utf-8")
-    with pytest.raises(ValueError, match=r"bad.jsonl:3"):
+    path.write_text('{"ok": 1}\nnot json\n{"ok": 2}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"bad.jsonl:2"):
         load_records(path)
+
+
+def test_an_incomplete_last_line_is_skipped(
+    recorder: TrajectoryRecorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    record_episode(recorder, "solver")
+    with recorder.path.open("a", encoding="utf-8") as handle:
+        handle.write('{"schema_version": 1, "run_id": "run-a", "messa')  # killed mid-write
+    with caplog.at_level(logging.WARNING):
+        (conversation,) = build_conversations(recorder.path)
+    assert conversation.num_trainable_turns == 2
+    assert "incomplete last line" in caplog.text
+
+
+def native_client(script: list[str]) -> TinkerChatClient:
+    return TinkerChatClient(
+        FakeSamplingClient(script),
+        fake_renderer("qwen3_instruct"),
+        model_name="fake/qwen3",
+        base_model="fake/qwen3",
+        renderer_name="qwen3_instruct",
+    )
+
+
+def test_repeated_identical_prompts_are_separate_samples(recorder: TrajectoryRecorder) -> None:
+    """k samples of one task by a reset agent must not overwrite each other."""
+    client = recorder.wrap(
+        ScriptedOpenAI([{"role": "assistant", "content": f"Paris ({i})"} for i in range(3)])
+    )
+    for _ in range(3):
+        client.chat.completions.create(messages=[SYSTEM, USER])
+    conversations = build_conversations(recorder.path)
+    assert [c.messages[-1]["content"] for c in conversations] == [
+        "Paris (0)",
+        "Paris (1)",
+        "Paris (2)",
+    ]
+
+
+def test_a_direct_answer_and_a_later_tool_run_stay_apart(recorder: TrajectoryRecorder) -> None:
+    client = recorder.wrap(ScriptedOpenAI([RESPONSE_FINAL, RESPONSE_CALL, RESPONSE_FINAL]))
+    client.chat.completions.create(messages=[SYSTEM, USER], tools=TOOLS)  # answers directly
+    client.chat.completions.create(messages=[SYSTEM, USER], tools=TOOLS)  # new agent, same task
+    client.chat.completions.create(messages=[SYSTEM, USER, HISTORY_CALL, TOOL_RESULT], tools=TOOLS)
+    first, second = build_conversations(recorder.path)
+    assert [m["role"] for m in first.messages] == ["system", "user", "assistant"]
+    assert [m["role"] for m in second.messages] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+
+
+def test_history_must_continue_with_an_output_of_the_previous_call(
+    recorder: TrajectoryRecorder,
+) -> None:
+    other = {"role": "assistant", "content": "Something the model never said."}
+    client = recorder.wrap(ScriptedOpenAI([RESPONSE_FINAL, RESPONSE_FINAL]))
+    client.chat.completions.create(messages=[SYSTEM, USER])
+    client.chat.completions.create(messages=[SYSTEM, USER, other, USER])
+    assert len(build_conversations(recorder.path)) == 2
+
+
+def test_a_single_string_filter_is_one_id(recorder: TrajectoryRecorder) -> None:
+    record_episode(recorder, "solver")
+    record_episode(recorder, "checker")
+    assert [c.agent_id for c in build_conversations(recorder.path, agent_ids="solver")] == [
+        "solver"
+    ]
+    assert len(build_conversations(recorder.path, run_ids="run-a")) == 2
+
+
+def test_with_n_choices_the_picked_one_is_trained(recorder: TrajectoryRecorder) -> None:
+    choices = ["First option.<|im_end|>", "Second option.<|im_end|>"]
+    client = recorder.wrap(native_client([*choices, "Done.<|im_end|>"]), transport="native")
+    client.chat.completions.create(messages=[USER], n=2)
+    # The caller keeps the second choice and continues.
+    picked = {"role": "assistant", "content": "Second option."}
+    follow_up = {"role": "user", "content": "Go on."}
+    client.chat.completions.create(messages=[USER, picked, follow_up])
+
+    (conversation,) = build_conversations(recorder.path)
+    turn = conversation.messages[1]
+    assert turn["content"] == "Second option."
+    assert turn["trainable"] is True
+    assert decode(turn[SAMPLED_KEY]["token_ids"]) == choices[1]
+    assert conversation.messages[-1]["content"] == "Done."
+
+
+def test_a_final_call_with_n_choices_adds_no_turn(recorder: TrajectoryRecorder) -> None:
+    client = recorder.wrap(native_client(["A.<|im_end|>", "B.<|im_end|>"]), transport="native")
+    client.chat.completions.create(messages=[USER], n=2)
+    assert build_conversations(recorder.path) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<tool_call>\n{"name": "add", "arguments": {a: 2}}\n</tool_call><|im_end|>',
+        "a<|im_end|>b<|im_end|>",  # the renderer raises on two stop tokens
+    ],
+)
+def test_malformed_outputs_are_not_trained_by_default(
+    recorder: TrajectoryRecorder, text: str
+) -> None:
+    recorder.wrap(native_client([text])).chat.completions.create(messages=[USER], tools=TOOLS)
+    assert build_conversations(recorder.path) == []
+    (conversation,) = build_conversations(recorder.path, include_malformed=True)
+    assert conversation.messages[-1]["trainable"] is True
