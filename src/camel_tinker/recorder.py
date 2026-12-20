@@ -19,6 +19,10 @@ logs a warning the first time an untagged call arrives while tags are in use.
 Writes are serialized by a lock per file, so one recorder (or several pointing at
 the same file) can be used from many threads and asyncio tasks at once. Separate
 processes should write separate files.
+
+A recorder only appends. If the file ends with an incomplete line, as a killed
+writer leaves it, the recorder starts its first record on a new line, so the
+record does not join the incomplete line and get lost with it.
 """
 
 from __future__ import annotations
@@ -66,6 +70,18 @@ def _lock_for(path: Path) -> threading.Lock:
     key = os.path.realpath(path)
     with _FILE_LOCKS_GUARD:
         return _FILE_LOCKS.setdefault(key, threading.Lock())
+
+
+def _ends_mid_line(path: Path) -> bool:
+    """Whether ``path`` has content that does not end with a newline."""
+    try:
+        with path.open("rb") as handle:
+            if handle.seek(0, os.SEEK_END) == 0:
+                return False
+            handle.seek(-1, os.SEEK_END)
+            return handle.read(1) != b"\n"
+    except FileNotFoundError:
+        return False
 
 
 def _jsonable(value: Any) -> Any:
@@ -163,6 +179,7 @@ class TrajectoryRecorder:
         self._lock = _lock_for(self.path)
         self._tags_used = False
         self._warned_untagged = False
+        self._tail_checked = False
 
     @property
     def run_id(self) -> str:
@@ -230,12 +247,25 @@ class TrajectoryRecorder:
 
         The record gets a ``seq`` field: this recorder's write counter, which
         orders records written by the same recorder.
+
+        If the file ends with an incomplete line, the first record of this
+        recorder starts on a new line. The incomplete line stays in the file.
         """
         record = _jsonable(entry)
         with self._lock:
             record["seq"] = next(self._seq)
             line = json.dumps(record, ensure_ascii=False) + "\n"
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._tail_checked:
+                self._tail_checked = True
+                if _ends_mid_line(self.path):
+                    logger.warning(
+                        "%s ends with an incomplete line, as an interrupted write leaves "
+                        "it. New records start on a new line. Remove the incomplete line "
+                        "before you read the file.",
+                        self.path,
+                    )
+                    line = "\n" + line
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write(line)
 

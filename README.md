@@ -166,7 +166,8 @@ Select the transport as follows:
   the prompt with the same renderer as `train`. It also keeps the exact sampled
   tokens. As a result, the training data is the same as the data that the model
   saw and wrote. `tests/test_render_match.py` examines this token by token, for
-  a conversation with tool calls.
+  a conversation with tool calls. The test uses the Qwen3 renderers and the
+  Qwen3.5 renderers.
 - Use `"openai"` for tools that support only the OpenAI API. You can also use it
   to compare results with the native transport.
 
@@ -183,15 +184,19 @@ model = create_tinker_model(base_model, recorder=recorder)
 
 Each model call adds one record to the file. A record has these fields:
 
+- `schema_version`, `record_id`: the version of the record layout and the
+  unique ID of the record.
 - `run_id`, `agent_id`: the run and the agent of the call.
 - `timestamp`, `seq`: the time and the order of the call.
-- `transport`, `model`: the transport and the model name.
+- `transport`, `method`, `model`: the transport, the client method, and the
+  model name.
 - `messages`, `tools`, `params`: the request.
 - `response`: the response message, with `tool_calls` and `reasoning_content`.
 - `finish_reason`, `usage`, `latency_s`, `error`: the result of the call.
 - `tinker`: the sampled token IDs (`completion_token_ids`), the renderer, the
   base model, and the number of tool calls that the renderer could not parse.
   Only the native transport fills this field.
+- `num_choices`: the number of choices in the response.
 - `alternatives`: the other choices of a request with `n > 1`. Each item has
   `response`, `finish_reason`, and `tinker`. For `n = 1`, the value is `null`.
 
@@ -221,6 +226,8 @@ These rules apply:
   sets a run ID for one block.
 - A lock for each file prevents mixed lines. Thus, you can use one recorder in
   many threads and asyncio tasks. Use a different file for each process.
+- The recorder only adds lines to the file. If the file ends with an incomplete
+  line, the recorder starts its first record on a new line and logs a warning.
 
 ## Make a dataset
 
@@ -245,6 +252,11 @@ conversations = build_conversations("runs/t.jsonl", transform=strip_hint)
 - The history of an agent can be reset or cut in a run. The tools of an agent
   can also change. In these cases, `build_conversations` makes one conversation
   for each continuous part, and it logs a warning.
+- camel-ai 0.2.90 changes the order of the history after a step that has two or
+  more tool rounds. In the next step, the final answer comes before the second
+  tool round. `build_conversations` then starts a new conversation at that
+  step, and it logs the same warning. The training data stays the same as the
+  data that the model saw.
 - Two identical requests are two different samples. For example, if you ask a
   new agent the same question three times, you get three conversations.
 - CAMEL does not send the reasoning of an assistant back to the model.
@@ -270,6 +282,9 @@ conversations = build_conversations("runs/t.jsonl", transform=strip_hint)
 - If the last line of a file is incomplete, `build_conversations` ignores it
   and logs a warning. This occurs if a process stops during a write. An invalid
   line at a different position causes an error.
+- If a recorder continues a file after an incomplete line, that line is no
+  longer the last line. It then causes an error that gives the line number.
+  Remove that line. All complete records stay in the file.
 - `save_conversations` writes conversations to a JSONL file.
   `load_conversations` reads them.
 
@@ -327,8 +342,9 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
 - **The native transport supports only the parts of the OpenAI API that agents
   use.** It does not support streaming or `response_format`. `tool_choice`
   must be `"auto"`. A custom `stop` string works only with renderers that stop
-  on strings. An unsupported option raises an error. The transport does not
-  ignore it.
+  on strings. These unsupported options raise an error. The transport ignores
+  the other request fields that it does not know, for example
+  `frequency_penalty`. It logs a warning one time for each of these fields.
 - **camel-tinker supports only text.** Image content and audio content raise
   `ConversionError`.
 - **Tools need a chat model with a renderer that supports tools.** Base models

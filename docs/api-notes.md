@@ -24,7 +24,7 @@ labels:
 | transformers | 5.27.1 | tinker-cookbook installs it. |
 | torch | 2.16.0 | tinker-cookbook installs it. |
 | mcp | 1.30.0 | Pinned below version 2. See [Environment](#environment). |
-| Python | 3.12.13 and 3.11.12 | All tests pass on the two versions. |
+| Python | 3.12.13 and 3.11.12 | All tests pass on the two versions. CI also runs them on Python 3.13. |
 
 Sources:
 
@@ -84,6 +84,20 @@ Files:
   - CAMEL writes the tool arguments again with
     `json.dumps(args, ensure_ascii=False)`.
   - Tool results have `tool_call_id` but no `name`.
+- **Order of the history after tool rounds.** We found this on 2026-12-20.
+  - `BaseModelBackend.preprocess_messages` puts each assistant message that has
+    tool calls together with its tool results.
+  - It releases only one of these groups before each message that has no tool
+    calls.
+  - Thus, after a step with two tool rounds, the next step sends this order:
+    tool round 1, the final answer, tool round 2, the new user message.
+  - In the step that makes the tool calls, the order is correct.
+  - The model gets the changed order at inference. camel-tinker records this
+    order, and `train` uses it.
+  - This request does not continue the previous request. Thus,
+    `build_conversations` starts a new conversation there.
+  - `tests/test_render_match.py` contains an xfail test for this order. When
+    camel-ai corrects the order, this test passes.
 - **Token counter.** If you do not give a `token_counter`, the backend uses
   `OpenAITokenCounter(GPT_4O_MINI)`. This counter downloads a tiktoken encoding
   at its first use.
@@ -205,6 +219,15 @@ Files:
     recommended renderer.
   - The text recipes give no image processor, also for models with vision
     support.
+- **Qwen3.5 renderers.** We examined them on 2026-12-20.
+  - `get_recommended_renderer_name("Qwen/Qwen3.5-4B")` gives `qwen3_5`.
+  - These renderers write a tool call as XML: `<function=name>` and
+    `<parameter=name>`.
+  - The generation prompt of `qwen3_5` ends with `<think>\n`. Thus, the sampled
+    tokens start in the think block.
+  - `tests/test_render_match.py` examines `qwen3_5` and
+    `qwen3_5_disable_thinking`. For these renderers, the text that training
+    renders again is the same as the sampled text.
 - **Tokenizer.** `tokenizer_utils.get_tokenizer(model_name)` loads the Hugging
   Face tokenizer and keeps it in a cache. For Llama 3, it loads a copy that has
   no access restriction. For Inkling, it uses tml-renderers.

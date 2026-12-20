@@ -248,6 +248,28 @@ def test_two_recorders_on_one_file_share_a_lock(tmp_path: Path) -> None:
     assert a._lock is b._lock
 
 
+def test_a_record_after_an_incomplete_line_starts_on_a_new_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "t.jsonl"
+    TrajectoryRecorder(path).wrap(ScriptedOpenAI([echo])).chat.completions.create(messages=MESSAGES)
+    fragment = '{"schema_version": 1, "run_id": "run-a", "messa'
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(fragment)  # the writer was killed here
+
+    # A new process continues the same file.
+    client = TrajectoryRecorder(path).wrap(ScriptedOpenAI([echo, echo]))
+    with caplog.at_level(logging.WARNING):
+        client.chat.completions.create(messages=MESSAGES)
+        client.chat.completions.create(messages=MESSAGES)
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[1] == fragment
+    assert [json.loads(line)["seq"] for line in (lines[0], *lines[2:])] == [0, 0, 1]
+    warnings = [r for r in caplog.records if "ends with an incomplete line" in r.getMessage()]
+    assert len(warnings) == 1  # only for the first record after the incomplete line
+
+
 def test_n_choices_are_recorded_as_alternatives(tmp_path: Path) -> None:
     texts = ["A.<|im_end|>", "B.<|im_end|>"]
     native = TinkerChatClient(

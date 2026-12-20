@@ -267,6 +267,27 @@ def test_an_incomplete_last_line_is_skipped(
     assert "incomplete last line" in caplog.text
 
 
+def test_no_record_is_lost_when_a_recorder_continues_after_an_interrupted_write(
+    recorder: TrajectoryRecorder,
+) -> None:
+    record_episode(recorder, "solver")
+    with recorder.path.open("a", encoding="utf-8") as handle:
+        handle.write('{"schema_version": 1, "run_id": "run-a", "messa')  # killed mid-write
+    resumed = TrajectoryRecorder(recorder.path, run_id="run-b")  # a new process, same file
+    record_episode(resumed, "solver")
+
+    # The incomplete line is no longer the last line, so it is an error that names the line.
+    with pytest.raises(ValueError, match=r"t.jsonl:3: invalid JSON"):
+        load_records(recorder.path)
+    lines = recorder.path.read_text(encoding="utf-8").splitlines()
+    recorder.path.write_text("\n".join([*lines[:2], *lines[3:]]) + "\n", encoding="utf-8")
+    conversations = build_conversations(recorder.path)
+    assert [(c.run_id, c.num_trainable_turns) for c in conversations] == [
+        ("run-a", 2),
+        ("run-b", 2),
+    ]
+
+
 def native_client(script: list[str]) -> TinkerChatClient:
     return TinkerChatClient(
         FakeSamplingClient(script),

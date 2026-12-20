@@ -13,8 +13,8 @@ ids recorded by the native transport. Assistant turns that no recorded response
 produced (for example text a caller wrote into an agent's memory) are kept as
 context but marked ``"trainable": False``. So are truncated outputs and outputs
 the native transport could not parse, unless asked otherwise. If an agent's
-history is reset or truncated within a run, its calls no longer extend each
-other; each unbroken stretch then becomes its own conversation. A call with
+history is reset, truncated or reordered within a run, its calls no longer extend
+each other; each unbroken stretch then becomes its own conversation. A call with
 ``n > 1`` choices adds no final turn, because CAMEL lets the caller pick one.
 """
 
@@ -127,7 +127,10 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
             if index == last:
                 logger.warning("%s:%d: skipped an incomplete last line (%s)", path, number, exc)
                 continue
-            raise ValueError(f"{path}:{number}: invalid JSON: {exc}") from exc
+            raise ValueError(
+                f"{path}:{number}: invalid JSON: {exc}. If an interrupted write left "
+                "this line, remove it"
+            ) from exc
         if not isinstance(row, dict):
             raise ValueError(f"{path}:{number}: expected a JSON object")
         rows.append(row)
@@ -444,7 +447,7 @@ def build_conversations(
         if len(episodes) > 1:
             logger.warning(
                 "agent %r in run %r has %d separate conversations (history reset, "
-                "truncated, or tools changed); building one per stretch",
+                "truncated or reordered, or tools changed); building one per stretch",
                 agent_id,
                 run_id,
                 len(episodes),
