@@ -12,6 +12,7 @@ expires after an hour.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from openai import OpenAI
 
 from camel_tinker import (
     TrainConfig,
+    TrainingPlan,
     TrainResult,
     TrajectoryRecorder,
     build_conversations,
@@ -57,20 +59,44 @@ def agent(model: Any, *, tools: bool = True) -> ChatAgent:
     )
 
 
+def assert_every_example_is_exact(plan: TrainingPlan) -> None:
+    """The prompts that training rebuilds are the prompts that Tinker sampled from."""
+    examples = plan.num_train_examples + plan.num_validation_examples
+    assert examples > 0
+    assert plan.num_prompt_mismatches == 0
+    assert plan.num_exact_examples == examples
+
+
 def test_native_agent_runs_with_tools_and_records(base_model: str, tmp_path: Path) -> None:
     recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    # top_k and timeout also go to the real SDK here.
     model = create_tinker_model(
-        base_model, recorder=recorder, model_config_dict={"max_tokens": MAX_TOKENS}
+        base_model,
+        recorder=recorder,
+        timeout=300,
+        model_config_dict={"max_tokens": MAX_TOKENS, "top_k": 50},
     )
     with recorder.tag(agent_id="calculator"):
         response = agent(model).step(QUESTIONS[0])
     print("native tool calls:", response.info["tool_calls"])
     print("native answer:", response.msgs[0].content if response.msgs else None)
-    records = recorder.path.read_text().splitlines()
+    records = [json.loads(line) for line in recorder.path.read_text().splitlines()]
     assert records
+
+    # Assumption of the native transport: the sampled tokens end with the stop
+    # token, so the renderer reports a stop sequence for each complete response.
+    endings = [(r["finish_reason"], r["tinker"]["termination"]) for r in records]
+    print("native finish reasons and terminations:", endings)
+    assert all(end == "stop_sequence" for finish, end in endings if finish != "length")
+
     conversations = build_conversations(recorder.path, include_truncated=True)
     assert conversations
     assert any("tinker_sampled" in m for m in conversations[0].messages)
+
+    config = TrainConfig(base_model=base_model, max_train_tokens=1)
+    plan = train(conversations, config, dry_run=True).plan  # no call to Tinker
+    print("native plan:", plan.summary())
+    assert_every_example_is_exact(plan)
 
 
 @pytest.fixture(scope="module")
@@ -95,6 +121,7 @@ def tiny_checkpoint(base_model: str, tmp_path_factory: pytest.TempPathFactory) -
     )
     plan = train(conversations, config, dry_run=True).plan
     print("live training plan:", plan.summary())
+    assert_every_example_is_exact(plan)
     result = train(conversations, config)
     print("live checkpoint:", result.sampler_path, "tokens:", result.tokens_used)
     return result
