@@ -1,6 +1,0 @@
-# Pins for development and CI; not package requirements.
-#
-# camel-ai 0.2.90 (the latest stable release on 2026-12-18) imports
-# `mcp.server.FastMCP`, which mcp 2.x removed. Without this pin,
-# `from camel.agents import ChatAgent` fails with ImportError.
-mcp<2

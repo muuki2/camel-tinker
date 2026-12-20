@@ -2,7 +2,8 @@
 
 This file lists the parts of the dependencies that camel-tinker uses. On
 2026-12-18, we examined the installed source code and the public documentation.
-If you upgrade one of these packages, examine these items again.
+On 2026-12-20, we examined the items again that have this date. If you upgrade
+one of these packages, examine these items again.
 
 Each item that comes from the original list of assumptions has one of these
 labels:
@@ -26,6 +27,14 @@ labels:
 | mcp | 1.30.0 | Pinned below version 2. See [Environment](#environment). |
 | Python | 3.12.13 and 3.11.12 | All tests pass on the two versions. CI also runs them on Python 3.13. |
 
+On 2026-12-20, a new installation got tinker-cookbook 0.8.4 and openai 3.74.1.
+All offline tests pass with these versions too.
+
+All offline tests also pass with the lowest versions that `pyproject.toml`
+permits: camel-ai 0.2.90, tinker 0.43.0, tinker-cookbook 0.8.2, openai 1.99.2,
+pydantic 2.10.6, torch 2.10.0, and mcp 1.3.0, on Python 3.11. A CI job tests
+these versions.
+
 Sources:
 
 - The installed packages in `site-packages`.
@@ -40,11 +49,21 @@ Sources:
 - **camel-ai 0.2.90 does not import with mcp 2.x.**
   - `camel/toolkits/base.py` contains `from mcp.server import FastMCP`.
   - mcp 2.0 changed this name to `mcp.server.mcpserver.MCPServer`.
-  - camel-ai requires `mcp>=1.3.0` and gives no upper limit. Thus, a new
-    installation gets mcp 2.3.0.
-  - With mcp 2.3.0, `from camel.agents import ChatAgent` raises `ImportError`.
-  - `constraints.txt` pins `mcp<2` for development and CI. The package
-    requirements do not contain this pin.
+  - camel-ai requires `mcp>=1.3.0` and gives no upper limit. Thus, without a
+    limit, a new installation gets mcp 2.x (2.4.0 on 2026-12-20).
+  - With mcp 2.x, `from camel.agents import ChatAgent` raises `ImportError`.
+    We reproduced this in a new environment on 2026-12-20.
+  - Thus, the requirements of camel-tinker contain `mcp<2`. Remove this limit
+    when camel-ai supports mcp 2.x.
+- **camel-ai 0.2.90 does not import with openai below 1.99.2.**
+  - camel-ai declares `openai>=1.86.0`.
+  - `camel/types/openai_types.py` imports
+    `ChatCompletionMessageFunctionToolCall`. openai has this name only from
+    version 1.99.2.
+  - Thus, the requirements of camel-tinker contain `openai>=1.99.2`.
+- **Direct imports.** camel-tinker imports `tinker`, `torch`, and `pydantic`.
+  The requirements name them, although tinker-cookbook and openai install them
+  too.
 
 ## CAMEL (camel-ai 0.2.90)
 
@@ -81,6 +100,8 @@ Files:
   - CAMEL removes `reasoning_content`
     (`BaseMessage.to_openai_assistant_message`).
   - CAMEL removes `<think>` blocks (`BaseModelBackend.preprocess_messages`).
+    It does this if `extract_thinking_from_response` is true, which is the
+    default.
   - CAMEL writes the tool arguments again with
     `json.dumps(args, ensure_ascii=False)`.
   - Tool results have `tool_call_id` but no `name`.
@@ -98,6 +119,12 @@ Files:
     `build_conversations` starts a new conversation there.
   - `tests/test_render_match.py` contains an xfail test for this order. When
     camel-ai corrects the order, this test passes.
+- **Timeout.** `OpenAICompatibleModel` uses `timeout`, or the `MODEL_TIMEOUT`
+  environment variable, or 180 seconds. It applies this value only to a client
+  that it makes itself. For the `"openai"` transport, camel-tinker makes the
+  client and applies the same rule. For the native transport, camel-tinker
+  gives `timeout` to `APIFuture.result`. Without `timeout`, the native
+  transport sets no limit.
 - **Token counter.** If you do not give a `token_counter`, the backend uses
   `OpenAITokenCounter(GPT_4O_MINI)`. This counter downloads a tiktoken encoding
   at its first use.
@@ -119,7 +146,11 @@ Files:
   - Signature: `ServiceClient(user_metadata=None, project_id=None, *,
     display_name=None, base_url=None, api_key=None, ...)`.
   - If you do not give `api_key`, it reads the `TINKER_API_KEY` environment
-    variable. If that variable is not set, it uses the stored credentials.
+    variable. If that variable is not set, it uses the stored credentials
+    (`~/.tinker/credentials.json`).
+  - camel-tinker gives no `api_key` to the SDK. Thus, this rule applies to the
+    native transport and to `train`. Only the `"openai"` transport reads the
+    variable itself, and it has no other source.
   - The default base URL is
     `https://tinker.thinkingmachines.dev/services/tinker-prod`.
 - **`create_lora_training_client`.** **Assumption: correct.**
@@ -147,6 +178,9 @@ Files:
     user_metadata=None)`.
   - It returns a future. The result has `.path`, in the format
     `tinker://<run>/sampler_weights/<name>`.
+  - The SDK documentation says that `ttl_seconds` must be between 3600 (one
+    hour) and 10 years. `TrainConfig` refuses a smaller value, because Tinker
+    would refuse it only after the training run.
 - **`save_weights_and_get_sampling_client`.** **Assumption: incorrect.**
   - It returns a future of a `SamplingClient`. It does not return a path.
   - The SDK marks its `name` argument as deprecated, and the function ignores
@@ -155,8 +189,8 @@ Files:
     `create_tinker_model` can load.
 - **`SamplingClient.sample`.** **Assumption: correct.**
   - Signature: `sample(prompt: ModelInput, num_samples, sampling_params, ...)`.
-  - It returns `APIFuture[SampleResponse]`. `APIFuture` has `.result()` and
-    `__await__`.
+  - It returns `APIFuture[SampleResponse]`. `APIFuture` has
+    `.result(timeout=None)` and `__await__`.
   - The SDK marks `sample_async` as deprecated. Use
     `await sampling_client.sample(...)`.
 - **`SamplingParams`.**
@@ -166,6 +200,8 @@ Files:
     does not accept a mixed list.
   - `max_tokens=None` gives no explicit limit. Thus, the native transport
     always sets a limit.
+  - `top_k=-1` sets no top-k limit. The native transport sends `top_k` only
+    if the request has it.
 - **`SampleResponse`.** Each item in `sequences` has `.tokens`, `.logprobs`,
   and `.stop_reason`. The value of `stop_reason` is `"length"` or `"stop"`.
 - **`Datum`.** `Datum(model_input=ModelInput, loss_fn_inputs={"target_tokens",
@@ -228,6 +264,11 @@ Files:
   - `tests/test_render_match.py` examines `qwen3_5` and
     `qwen3_5_disable_thinking`. For these renderers, the text that training
     renders again is the same as the sampled text.
+  - `qwen3_5_preserve_thinking` keeps the reasoning of earlier turns in the
+    prompt. The other Qwen3 and Qwen3.5 renderers remove it. CAMEL does not
+    send this reasoning back, so this renderer changes nothing for a CAMEL
+    agent. For a caller that does send it back, a test in
+    `tests/test_render_match.py` examines that training keeps it.
 - **Tokenizer.** `tokenizer_utils.get_tokenizer(model_name)` loads the Hugging
   Face tokenizer and keeps it in a cache. For Llama 3, it loads a copy that has
   no access restriction. For Inkling, it uses tml-renderers.
@@ -279,8 +320,8 @@ The Hugging Face Qwen3 template gives this text. We examined it with
 
     <think>\nI should call add.\n</think>\n\n<tool_call>...
 
-`Qwen3Renderer.build_supervised_example` in tinker-cookbook 0.8.2 gives one
-newline more:
+`Qwen3Renderer.build_supervised_example` in tinker-cookbook 0.8.2 and 0.8.4
+gives one newline more:
 
     <think>\nI should call add.\n</think>\n\n\n<tool_call>...
 

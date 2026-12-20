@@ -1,5 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.24"]
+# 1.27 is the first version that writes the licence fields below into the metadata.
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -27,22 +28,46 @@ classifiers = [
 ]
 dependencies = [
     "camel-ai>=0.2.90",
+    "tinker>=0.43",
     "tinker-cookbook>=0.8.2",
-    "openai>=1.86",
+    # camel-ai 0.2.90 declares openai>=1.86 but imports a name that openai has
+    # only from 1.99.2 (ChatCompletionMessageFunctionToolCall).
+    "openai>=1.99.2",
+    "pydantic>=2",
+    "torch",
+    # camel-ai 0.2.90 imports mcp.server.FastMCP, which mcp 2.x removed. Without
+    # this limit, `from camel.agents import ChatAgent` raises ImportError.
+    # Remove the limit when camel-ai supports mcp 2.x.
+    "mcp<2",
 ]
+
+[project.urls]
+Repository = "https://github.com/muuki2/camel-tinker"
+Issues = "https://github.com/muuki2/camel-tinker/issues"
+Changelog = "https://github.com/muuki2/camel-tinker/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
-    "ruff>=0.6",
-    "mypy>=1.11",
+    "ruff>=0.17",
+    "mypy>=2.5",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/camel_tinker"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "examples", "docs", "README.md", "CHANGELOG.md", "LICENSE"]
+include = [
+    "src",
+    "tests",
+    "examples",
+    "docs",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
