@@ -21,14 +21,20 @@ the same file) can be used from many threads and asyncio tasks at once. Separate
 processes should write separate files.
 
 A recorder only appends. If the file ends with an incomplete line, as a killed
-writer leaves it, the recorder starts its first record on a new line, so the
-record does not join the incomplete line and get lost with it.
+writer or a failed write leaves it, the recorder starts the next record on a new
+line, so the record does not join the incomplete line and get lost with it.
+
+A record holds the run id and the agent id that were in effect when the call
+started. If a record cannot be written, for example because the disk is full, the
+call raises that error although the model has answered: a run that cannot record
+its calls stops. If the model call itself failed, its own error is raised.
 """
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import inspect
 import itertools
 import json
 import logging
@@ -37,9 +43,10 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from pydantic import BaseModel
 
@@ -72,16 +79,41 @@ def _lock_for(path: Path) -> threading.Lock:
         return _FILE_LOCKS.setdefault(key, threading.Lock())
 
 
-def _ends_mid_line(path: Path) -> bool:
-    """Whether ``path`` has content that does not end with a newline."""
+def _ends_mid_line(handle: BinaryIO) -> bool:
+    """Whether the open file has content that does not end with a newline."""
     try:
-        with path.open("rb") as handle:
-            if handle.seek(0, os.SEEK_END) == 0:
-                return False
-            handle.seek(-1, os.SEEK_END)
-            return handle.read(1) != b"\n"
-    except FileNotFoundError:
+        if handle.seek(0, os.SEEK_END) == 0:
+            return False
+        handle.seek(-1, os.SEEK_END)
+        return handle.read(1) != b"\n"
+    except OSError:  # not seekable, for example a pipe
         return False
+
+
+def encode_json_line(value: Any) -> bytes:
+    """Return ``value`` as one JSON line in UTF-8.
+
+    Text that UTF-8 cannot hold (a lone surrogate) is written with JSON escapes
+    instead. Both forms read back to the same value.
+    """
+    try:
+        return (json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8")
+    except UnicodeEncodeError:
+        return (json.dumps(value, ensure_ascii=True) + "\n").encode("ascii")
+
+
+def is_unset(value: Any) -> bool:
+    """Whether ``value`` is the OpenAI client's marker for an argument not given."""
+    return type(value).__name__ in ("NotGiven", "Omit")
+
+
+@dataclass(frozen=True)
+class _Tags:
+    """The run and agent a call belongs to, read when the call starts."""
+
+    run_id: str
+    agent_id: str | None
+    tagged: bool
 
 
 def _jsonable(value: Any) -> Any:
@@ -115,6 +147,7 @@ def _choice_fields(
             "base_model": extra.get("base_model"),
             "renderer": extra.get("renderer"),
             "prompt_token_count": extra.get("prompt_token_count"),
+            "prompt_sha256": extra.get("prompt_sha256"),
             "completion_token_ids": sampled.get("token_ids"),
             "termination": sampled.get("termination"),
             "unparsed_tool_calls": sampled.get("unparsed_tool_calls", 0),
@@ -179,7 +212,6 @@ class TrajectoryRecorder:
         self._lock = _lock_for(self.path)
         self._tags_used = False
         self._warned_untagged = False
-        self._tail_checked = False
 
     @property
     def run_id(self) -> str:
@@ -242,32 +274,41 @@ class TrajectoryRecorder:
         cls = AsyncRecordingClient if asynchronous else RecordingClient
         return cls(client, self, agent_id=agent_id, transport=transport)
 
+    def _current_tags(self) -> _Tags:
+        agent_id, run_id = self._agent_tag.get(), self._run_tag.get()
+        return _Tags(
+            run_id=run_id or self._run_id,
+            agent_id=agent_id,
+            tagged=agent_id is not None or run_id is not None,
+        )
+
     def write(self, entry: Mapping[str, Any]) -> None:
         """Append one record as a JSON line. Safe to call from any thread.
 
         The record gets a ``seq`` field: this recorder's write counter, which
         orders records written by the same recorder.
 
-        If the file ends with an incomplete line, the first record of this
-        recorder starts on a new line. The incomplete line stays in the file.
+        If the file ends with an incomplete line, the record starts on a new
+        line. The incomplete line stays in the file.
+
+        Raises:
+            OSError: If the file cannot be written.
         """
         record = _jsonable(entry)
         with self._lock:
             record["seq"] = next(self._seq)
-            line = json.dumps(record, ensure_ascii=False) + "\n"
+            data = encode_json_line(record)
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            if not self._tail_checked:
-                self._tail_checked = True
-                if _ends_mid_line(self.path):
+            with self.path.open("a+b") as handle:
+                if _ends_mid_line(handle):
                     logger.warning(
                         "%s ends with an incomplete line, as an interrupted write leaves "
                         "it. New records start on a new line. Remove the incomplete line "
                         "before you read the file.",
                         self.path,
                     )
-                    line = "\n" + line
-            with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
+                    data = b"\n" + data
+                handle.write(data)
 
     def _record_call(
         self,
@@ -280,20 +321,16 @@ class TrajectoryRecorder:
         agent_id: str | None,
         transport: str | None,
         method: str,
+        tags: _Tags,
     ) -> None:
         params = {
             key: value
             for key, value in kwargs.items()
-            if key not in ("messages", "tools") and key not in _UNRECORDED_FIELDS
+            if key not in ("messages", "tools")
+            and key not in _UNRECORDED_FIELDS
+            and not is_unset(value)
         }
-        tagged_agent = self._agent_tag.get()
-        if (
-            self._tags_used
-            and agent_id is None
-            and tagged_agent is None
-            and self._run_tag.get() is None
-            and not self._warned_untagged
-        ):
+        if self._tags_used and agent_id is None and not tags.tagged and not self._warned_untagged:
             self._warned_untagged = True
             logger.warning(
                 "a call reached the recorder without a tag although tags are in use. "
@@ -304,8 +341,8 @@ class TrajectoryRecorder:
         entry: dict[str, Any] = {
             "schema_version": RECORD_SCHEMA_VERSION,
             "record_id": uuid.uuid4().hex,
-            "run_id": self.run_id,
-            "agent_id": agent_id or tagged_agent or DEFAULT_AGENT_ID,
+            "run_id": tags.run_id,
+            "agent_id": agent_id or tags.agent_id or DEFAULT_AGENT_ID,
             "timestamp": datetime.fromtimestamp(started, tz=UTC).isoformat(),
             "transport": transport,
             "method": method,
@@ -334,25 +371,44 @@ class _CallContext:
         self.agent_id = agent_id
         self.transport = transport
 
-    def record(
-        self,
-        method: str,
-        kwargs: Mapping[str, Any],
-        response: Any,
-        error: BaseException | None,
-        started: float,
-        t0: float,
-    ) -> None:
-        self.recorder._record_call(
-            kwargs=kwargs,
+    def start(self, method: str, kwargs: Mapping[str, Any]) -> _PendingCall:
+        """Note the time and the tags of a call that is about to be made."""
+        return _PendingCall(self, method, kwargs)
+
+
+class _PendingCall:
+    """A call in flight. Its record holds the tags in effect when it started."""
+
+    def __init__(self, ctx: _CallContext, method: str, kwargs: Mapping[str, Any]) -> None:
+        self._ctx = ctx
+        self._method = method
+        self._kwargs = kwargs
+        self._started, self._t0 = time.time(), time.perf_counter()
+        self._tags = ctx.recorder._current_tags()
+
+    def _record(self, response: Any, error: BaseException | None) -> None:
+        self._ctx.recorder._record_call(
+            kwargs=self._kwargs,
             response=response,
             error=error,
-            started=started,
-            latency_s=time.perf_counter() - t0,
-            agent_id=self.agent_id,
-            transport=self.transport,
-            method=method,
+            started=self._started,
+            latency_s=time.perf_counter() - self._t0,
+            agent_id=self._ctx.agent_id,
+            transport=self._ctx.transport,
+            method=self._method,
+            tags=self._tags,
         )
+
+    def succeeded(self, response: Any) -> None:
+        """Record the response. A failure to write the record is raised."""
+        self._record(response, None)
+
+    def failed(self, error: BaseException) -> None:
+        """Record the error. A failure to write the record never hides ``error``."""
+        try:
+            self._record(None, error)
+        except Exception:
+            logger.exception("could not record a failed call; its own error is raised")
 
 
 def _refuse_stream(kwargs: Mapping[str, Any]) -> None:
@@ -370,13 +426,22 @@ class _Completions:
 
     def _call(self, method: str, kwargs: dict[str, Any]) -> Any:
         _refuse_stream(kwargs)
-        started, t0 = time.time(), time.perf_counter()
+        call = self._ctx.start(f"{self._prefix}.{method}", kwargs)
         try:
             response = getattr(self._get_inner(), method)(**kwargs)
         except Exception as exc:
-            self._ctx.record(f"{self._prefix}.{method}", kwargs, None, exc, started, t0)
+            call.failed(exc)
             raise
-        self._ctx.record(f"{self._prefix}.{method}", kwargs, response, None, started, t0)
+        if inspect.isawaitable(response):
+            # Nothing ran yet: an async client only starts when it is awaited.
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+            raise TypeError(
+                "the wrapped client is asynchronous; wrap it with "
+                "recorder.wrap(client, asynchronous=True)"
+            )
+        call.succeeded(response)
         return response
 
     def create(self, **kwargs: Any) -> Any:
@@ -398,15 +463,26 @@ class _Completions:
 class _AsyncCompletions(_Completions):
     """Async counterpart of :class:`_Completions`."""
 
+    _warned_sync = False
+
     async def _acall(self, method: str, kwargs: dict[str, Any]) -> Any:
         _refuse_stream(kwargs)
-        started, t0 = time.time(), time.perf_counter()
+        call = self._ctx.start(f"{self._prefix}.{method}", kwargs)
         try:
-            response = await getattr(self._get_inner(), method)(**kwargs)
+            response = getattr(self._get_inner(), method)(**kwargs)
+            if inspect.isawaitable(response):
+                response = await response
+            elif not self._warned_sync:
+                # The call already ran (and blocked the event loop). Keep its response.
+                self._warned_sync = True
+                logger.warning(
+                    "the wrapped client is synchronous but was wrapped with "
+                    "asynchronous=True; its calls block the event loop"
+                )
         except Exception as exc:
-            self._ctx.record(f"{self._prefix}.{method}", kwargs, None, exc, started, t0)
+            call.failed(exc)
             raise
-        self._ctx.record(f"{self._prefix}.{method}", kwargs, response, None, started, t0)
+        call.succeeded(response)
         return response
 
     async def create(self, **kwargs: Any) -> Any:

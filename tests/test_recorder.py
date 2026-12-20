@@ -331,3 +331,122 @@ def test_tags_do_not_reach_camel_step_timeout_threads(
     agent(model("solver")).step(QUESTION)
     later = [r for r in read(recorder.path) if r["run_id"] == "run-1"]
     assert {r["agent_id"] for r in later} == {"solver"}
+
+
+def test_a_failed_write_does_not_cost_the_next_record(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    client = recorder.wrap(ScriptedOpenAI([echo, echo]))
+    client.chat.completions.create(messages=MESSAGES)
+    # A write of this recorder fails part of the way, for example on a full disk.
+    with recorder.path.open("a", encoding="utf-8") as handle:
+        handle.write('{"schema_version": 1, "run_')
+
+    with caplog.at_level(logging.WARNING):
+        client.chat.completions.create(messages=MESSAGES)
+
+    lines = recorder.path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    assert [json.loads(line)["seq"] for line in (lines[0], lines[2])] == [0, 1]
+    assert "ends with an incomplete line" in caplog.text
+
+
+def test_text_that_utf8_cannot_hold_is_recorded(tmp_path: Path) -> None:
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    client = recorder.wrap(ScriptedOpenAI([{"role": "assistant", "content": "ok"}]))
+    lone_surrogate = "a name from the file system: \udcff"
+    response = client.chat.completions.create(
+        messages=[{"role": "user", "content": lone_surrogate}]
+    )
+    assert response.choices[0].message.content == "ok"
+    (record,) = read(recorder.path)
+    assert record["messages"][0]["content"] == lone_surrogate
+    assert record["response"]["content"] == "ok"
+
+
+def test_a_record_holds_the_run_in_effect_when_the_call_started(tmp_path: Path) -> None:
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl", run_id="run-1")
+    started = asyncio.Event()
+
+    class SlowCompletions:
+        async def create(self, **kwargs: object) -> dict:
+            started.set()
+            await asyncio.sleep(0.01)
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+    class SlowClient:
+        chat = type("Chat", (), {"completions": SlowCompletions()})()
+
+    client = recorder.wrap(SlowClient(), asynchronous=True)
+
+    async def main() -> None:
+        call = asyncio.create_task(client.chat.completions.create(messages=MESSAGES))
+        await started.wait()
+        recorder.new_run("run-2")  # the next episode starts while the call is in flight
+        await call
+
+    asyncio.run(main())
+    (record,) = read(recorder.path)
+    assert record["run_id"] == "run-1"
+
+
+def test_a_failure_to_record_an_error_does_not_hide_the_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(kwargs: dict) -> dict:
+        raise RuntimeError("upstream failed")
+
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file where the recorder needs a folder")
+    client = TrajectoryRecorder(blocked / "t.jsonl").wrap(ScriptedOpenAI([boom]))
+    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match="upstream failed"):
+        client.chat.completions.create(messages=MESSAGES)
+    assert "could not record a failed call" in caplog.text
+
+
+def test_a_record_that_cannot_be_written_stops_the_call(tmp_path: Path) -> None:
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file where the recorder needs a folder")
+    client = TrajectoryRecorder(blocked / "t.jsonl").wrap(ScriptedOpenAI([echo]))
+    with pytest.raises(OSError):
+        client.chat.completions.create(messages=MESSAGES)
+
+
+def test_an_async_client_in_a_sync_wrapper_is_refused(tmp_path: Path) -> None:
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    inner = ScriptedOpenAI([echo], is_async=True)
+    client = recorder.wrap(inner)  # asynchronous=True is missing
+    with pytest.raises(TypeError, match="asynchronous=True"):
+        client.chat.completions.create(messages=MESSAGES)
+    assert inner.requests == []  # the model was not called
+    assert not recorder.path.exists()
+
+
+def test_a_sync_client_in_an_async_wrapper_keeps_its_response(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    client = recorder.wrap(ScriptedOpenAI([echo, echo]), asynchronous=True)
+
+    async def main() -> list:
+        return [await client.chat.completions.create(messages=MESSAGES) for _ in range(2)]
+
+    with caplog.at_level(logging.WARNING):
+        responses = asyncio.run(main())
+    assert [r.choices[0].message.content for r in responses] == ["echo: What is 2+3?"] * 2
+    assert len(read(recorder.path)) == 2
+    assert caplog.text.count("block the event loop") == 1
+
+
+def test_arguments_that_were_not_given_are_not_recorded(tmp_path: Path) -> None:
+    from openai import NOT_GIVEN
+
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    client = recorder.wrap(ScriptedOpenAI([echo]))
+    client.chat.completions.create(
+        model="m", messages=MESSAGES, temperature=NOT_GIVEN, top_p=0.9, tools=NOT_GIVEN
+    )
+    (record,) = read(recorder.path)
+    assert record["params"] == {"model": "m", "top_p": 0.9}
+    assert record["tools"] is None

@@ -222,6 +222,8 @@ def test_recorder_wraps_both_transports(tmp_path: Path, monkeypatch: pytest.Monk
         ({"transport": "grpc"}, "unknown transport"),
         ({"base_url": "https://x"}, "base_url"),
         ({"renderer": object()}, "renderer_name and base_model"),
+        ({"timeout": 0}, "timeout"),
+        ({"default_max_tokens": 0}, "default_max_tokens"),
     ],
 )
 def test_invalid_native_arguments(kwargs: dict, match: str) -> None:
@@ -248,3 +250,16 @@ def test_tokenizer_token_counter() -> None:
         {"role": "user", "content": [{"type": "text", "text": "de"}]},
     ]
     assert counter.count_tokens_from_messages(messages) == (4 + 3) + (4 + 3 + 2) + (4 + 2)
+
+
+def test_native_backend_passes_the_timeout_to_its_clients() -> None:
+    model: Any = create_tinker_model(
+        CHECKPOINT,
+        base_model="fake/qwen3",
+        renderer_name="qwen3",
+        renderer=fake_renderer("qwen3"),
+        sampling_client=FakeSamplingClient([]),
+        timeout=45,
+    )
+    assert model._client._engine.timeout == 45
+    assert model._async_client._engine.timeout == 45

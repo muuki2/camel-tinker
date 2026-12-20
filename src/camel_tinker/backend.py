@@ -31,7 +31,11 @@ Transport = Literal["native", "openai"]
 """How the backend reaches Tinker: the native SDK or the OpenAI-compatible endpoint."""
 
 API_KEY_ENV = "TINKER_API_KEY"
-"""Environment variable holding the Tinker API key. It is never read from anywhere else."""
+"""Environment variable holding the Tinker API key.
+
+camel-tinker reads the key from this variable only, and only for the OpenAI
+transport. For the native transport and for training, the Tinker SDK finds the key
+itself: in this variable, or else in the credentials that its own login stored."""
 
 DEFAULT_OPENAI_BASE_URL = "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1"
 """Tinker's OpenAI-compatible endpoint (beta), as documented on 2026-12-18."""
@@ -120,24 +124,32 @@ def create_tinker_model(
       Tinker applies the chat template server-side, and training re-renders text,
       so it can drift from what the model saw.
 
-    The API key is read from the ``TINKER_API_KEY`` environment variable only.
+    Set the API key in the ``TINKER_API_KEY`` environment variable. The OpenAI
+    transport needs it there. The native transport leaves the key to the Tinker
+    SDK, which reads the same variable and otherwise uses the credentials its own
+    login stored. camel-tinker never writes the key to a file or a log.
 
     Args:
         model: A base model name (``"Qwen/Qwen3-8B"``) or a sampler checkpoint path
             (``"tinker://<run>/sampler_weights/<name>"``).
         transport: ``"native"`` or ``"openai"``.
         base_model: Base model of a checkpoint. Native transport: looked up from
-            Tinker when omitted. Not needed for a base model name.
+            Tinker when omitted. Not needed for a base model name. The OpenAI
+            transport ignores it.
         renderer_name: Renderer to use (native transport). Defaults to the one
             tinker-cookbook recommends for the base model; must match training.
+            The OpenAI transport ignores it: Tinker applies the chat template.
         model_config_dict: Request defaults passed to every call, for example
             ``{"temperature": 0.7, "max_tokens": 1024}``.
         recorder: If given, every request and response is recorded.
         agent_id: Fixed agent id for recorded calls through this backend.
         token_counter: CAMEL token counter. Native default: the model's tokenizer.
             OpenAI default: CAMEL's (tiktoken-based) counter.
-        timeout: Request timeout in seconds (OpenAI transport).
-        max_retries: Retries for failed requests (OpenAI transport).
+        timeout: Seconds to wait for one response. OpenAI transport: defaults to
+            the ``MODEL_TIMEOUT`` environment variable (CAMEL's convention), else
+            180. Native transport: no limit of its own when omitted.
+        max_retries: Retries for failed requests (OpenAI transport). The native
+            transport uses the retries of the Tinker SDK.
         base_url: OpenAI-compatible endpoint. Defaults to ``TINKER_OPENAI_BASE_URL``
             or :data:`DEFAULT_OPENAI_BASE_URL`.
         service_client: Tinker service client to reuse (native transport).
@@ -145,13 +157,15 @@ def create_tinker_model(
             (native transport). Share one across backends to avoid reloading.
         renderer: Renderer to use instead of loading one (native transport);
             requires ``renderer_name`` and ``base_model``.
-        default_max_tokens: Completion length when a request sets none (native).
+        default_max_tokens: Completion length when a request sets none (native
+            transport). The OpenAI transport ignores it.
 
     Returns:
         A CAMEL ``BaseModelBackend`` usable as ``ChatAgent(model=...)``.
 
     Raises:
-        ValueError: On arguments that do not fit the transport.
+        ValueError: On arguments that do not fit the transport, or a
+            ``timeout`` or ``default_max_tokens`` that is not positive.
         RuntimeError: If the OpenAI transport is used without ``TINKER_API_KEY``.
     """
     config = dict(model_config_dict or {})
@@ -168,6 +182,7 @@ def create_tinker_model(
             sampling_client=sampling_client,
             renderer=renderer,
             default_max_tokens=default_max_tokens,
+            timeout=timeout,
         )
         token_counter = token_counter or counter
     elif transport == "openai":
@@ -207,9 +222,15 @@ def _native_clients(
     sampling_client: SamplingClientLike | None,
     renderer: Renderer | None,
     default_max_tokens: int,
+    timeout: float | None,
 ) -> tuple[TinkerChatClient, AsyncTinkerChatClient, BaseTokenCounter]:
     if renderer is not None and (renderer_name is None or base_model is None):
         raise ValueError("pass renderer_name and base_model together with renderer")
+    # Checked here, before a sampling client is created on Tinker.
+    if default_max_tokens < 1:
+        raise ValueError(f"default_max_tokens must be at least 1, got {default_max_tokens}")
+    if timeout is not None and not timeout > 0:
+        raise ValueError(f"timeout must be positive, got {timeout}")
 
     checkpoint = is_checkpoint_path(model)
     if sampling_client is None:
@@ -239,6 +260,7 @@ def _native_clients(
         "base_model": base_model,
         "renderer_name": name,
         "default_max_tokens": default_max_tokens,
+        "timeout": timeout,
     }
     return (
         TinkerChatClient(sampling_client, renderer, **shared),

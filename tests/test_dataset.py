@@ -385,3 +385,100 @@ def test_malformed_outputs_are_not_trained_by_default(
     assert build_conversations(recorder.path) == []
     (conversation,) = build_conversations(recorder.path, include_malformed=True)
     assert conversation.messages[-1]["trainable"] is True
+
+
+def test_a_failed_save_keeps_the_file_that_was_there(
+    recorder: TrajectoryRecorder, tmp_path: Path
+) -> None:
+    record_episode(recorder, "solver")
+    (good,) = build_conversations(recorder.path)
+    path = tmp_path / "conversations.jsonl"
+    save_conversations([good], path)
+    before = path.read_bytes()
+
+    bad = Conversation.from_dict(good.to_dict())
+    bad.metadata["note"] = {"a set cannot be written as JSON"}
+    with pytest.raises(TypeError):
+        save_conversations([bad, good], path)
+    assert path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir() if p.name != "t.jsonl"] == [path.name]
+
+
+def test_text_that_utf8_cannot_hold_survives_a_save(tmp_path: Path) -> None:
+    conversation = Conversation(
+        run_id="r",
+        agent_id="a",
+        messages=[
+            {"role": "user", "content": "a file name: \udcff"},
+            {"role": "assistant", "content": "ok"},
+        ],
+    )
+    path = tmp_path / "conversations.jsonl"
+    save_conversations([conversation], path)
+    assert load_conversations(path) == [conversation]
+
+
+def test_a_file_that_starts_with_a_byte_order_mark_is_read(recorder: TrajectoryRecorder) -> None:
+    record_episode(recorder, "solver")
+    text = recorder.path.read_text(encoding="utf-8")
+    recorder.path.write_text(text, encoding="utf-8-sig")  # as some editors save it
+    assert len(load_records(recorder.path)) == 2
+    assert len(build_conversations(recorder.path)) == 1
+
+
+def test_a_turn_that_is_not_text_does_not_stop_the_other_conversations(
+    recorder: TrajectoryRecorder,
+) -> None:
+    record_episode(recorder, "solver")
+    client = recorder.wrap(ScriptedOpenAI([RESPONSE_FINAL, RESPONSE_FINAL]), transport="openai")
+    refusal = {"role": "assistant", "content": [{"type": "refusal", "refusal": "No."}]}
+    with recorder.tag(agent_id="other"):
+        client.chat.completions.create(model="m", messages=[USER])
+        client.chat.completions.create(model="m", messages=[USER, refusal, USER])
+
+    conversations = build_conversations(recorder.path)
+    # The turn that cannot be read is kept as context and is not trained.
+    assert sorted(c.agent_id for c in conversations) == ["other", "other", "solver"]
+    with_refusal = next(c for c in conversations if len(c.messages) == 4)
+    assert with_refusal.messages[1]["trainable"] is False
+    assert with_refusal.num_trainable_turns == 1
+
+
+def test_records_of_a_newer_layout_are_refused(recorder: TrajectoryRecorder) -> None:
+    record_episode(recorder, "solver")
+    records = load_records(recorder.path)
+    records[1]["schema_version"] = 2
+    with pytest.raises(ValueError, match="upgrade camel-tinker"):
+        build_conversations(records)
+
+
+def test_conversations_share_nothing_with_the_records(recorder: TrajectoryRecorder) -> None:
+    parts = [{"type": "text", "text": "What is 2+3?"}]
+    client = recorder.wrap(ScriptedOpenAI([RESPONSE_FINAL]), transport="openai")
+    client.chat.completions.create(model="m", messages=[{"role": "user", "content": parts}])
+    records = load_records(recorder.path)
+    (conversation,) = build_conversations(records)
+    conversation.messages[0]["content"][0]["text"] = "edited"
+    assert records[0]["messages"][0]["content"][0]["text"] == "What is 2+3?"
+
+
+def test_records_without_a_sequence_number_keep_their_order() -> None:
+    def record(messages: list, response: dict, timestamp: str) -> dict:
+        return {
+            "run_id": "r",
+            "agent_id": "a",
+            "timestamp": timestamp,
+            "seq": None,
+            "messages": messages,
+            "response": response,
+        }
+
+    first = record([USER], RESPONSE_FINAL, "2026-12-20T10:00:00+00:00")
+    second = record(
+        [USER, RESPONSE_FINAL, USER],
+        {"role": "assistant", "content": "Still 5."},
+        "2026-12-20T10:00:01+00:00",
+    )
+    (conversation,) = build_conversations([second, first])
+    assert [m["content"] for m in conversation.messages][-1] == "Still 5."
+    assert conversation.num_trainable_turns == 2

@@ -15,7 +15,7 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import tinker
 import torch
@@ -33,14 +33,18 @@ from tinker_cookbook.renderers import (
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 __all__ = [
+    "REASONING_SENT_KEY",
     "SAMPLED_KEY",
     "TRAINABLE_KEY",
+    "CheckedExample",
     "ConversionError",
     "OpenAIMessage",
     "OpenAITool",
     "assistant_signature",
+    "conversation_to_checked_examples",
     "conversation_to_examples",
     "load_renderer",
+    "prompt_fingerprint",
     "renderer_message_to_openai",
     "resolve_renderer_name",
     "split_reasoning",
@@ -61,9 +65,18 @@ TRAINABLE_KEY = "trainable"
 SAMPLED_KEY = "tinker_sampled"
 """Optional key on assistant messages holding the token ids the model sampled.
 
-Its value is a dict with ``token_ids``, ``base_model``, ``renderer`` and
-``signature`` (see :func:`assistant_signature`). The dataset builder sets it from
-native-transport records."""
+Its value is a dict with ``token_ids``, ``base_model``, ``renderer``,
+``signature`` (see :func:`assistant_signature`) and, if the record has it,
+``prompt_sha256`` (see :func:`prompt_fingerprint`). The dataset builder sets it
+from native-transport records."""
+
+REASONING_SENT_KEY = "reasoning_sent"
+"""Optional boolean key on assistant messages; ``True`` if later requests sent the
+turn's reasoning back to the model.
+
+CAMEL does not send reasoning back, so a turn without this key loses its reasoning
+when it is part of the history of a later turn. The dataset builder sets the key
+for callers that do send it."""
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +149,23 @@ def tool_specs_from_openai(tools: Sequence[Mapping[str, Any]]) -> list[ToolSpec]
             )
         )
     return specs
+
+
+def prompt_fingerprint(prompt: tinker.ModelInput) -> str:
+    """Return the SHA-256 of a prompt's token ids.
+
+    The native transport records it for every call. Training compares it with the
+    prompt it rebuilds, which shows whether the model is trained on the prompt it
+    saw at inference.
+
+    Args:
+        prompt: A text-only model input.
+
+    Returns:
+        A hex digest.
+    """
+    tokens = " ".join(str(int(token)) for token in prompt.to_ints())
+    return hashlib.sha256(tokens.encode("ascii")).hexdigest()
 
 
 def split_reasoning(content: str) -> tuple[str | None, str]:
@@ -428,6 +458,24 @@ def _sampled_tokens(
     return [int(t) for t in tokens]
 
 
+class CheckedExample(NamedTuple):
+    """One supervised example and how it compares with inference.
+
+    Attributes:
+        model_input: The prompt followed by the assistant turn.
+        weights: One loss weight per token; non-zero on the turn only.
+        exact: ``True`` if the example is proven equal to inference: the prompt has
+            the fingerprint the native transport recorded, and the turn is the
+            sampled tokens. ``False`` if the prompt differs from the recorded one.
+            ``None`` if there is nothing to compare with (no recorded fingerprint,
+            or a turn that was re-rendered from text).
+    """
+
+    model_input: tinker.ModelInput
+    weights: torch.Tensor
+    exact: bool | None
+
+
 def conversation_to_examples(
     messages: Sequence[Mapping[str, Any]],
     tools: Sequence[Mapping[str, Any]] | None,
@@ -441,9 +489,9 @@ def conversation_to_examples(
     Each trainable assistant turn becomes one example: the prompt the model saw
     for that turn, followed by the turn itself. Only the turn's own tokens get
     non-zero weight. The prompt is built with ``renderer.build_generation_prompt``
-    from the history, exactly as the native transport builds it at inference;
-    earlier assistant turns lose their reasoning because CAMEL does not send it
-    back to the model.
+    from the history, exactly as the native transport builds it at inference.
+    Earlier assistant turns lose their reasoning, because CAMEL does not send it
+    back to the model, unless they carry ``"reasoning_sent": True``.
 
     The turn itself is taken from the token ids the model sampled when the
     message carries them (the native transport records them) and they match
@@ -467,12 +515,41 @@ def conversation_to_examples(
         ``(model_input, weights)`` pairs, as tinker-cookbook's
         ``build_supervised_example`` returns them.
     """
-    examples: list[tuple[tinker.ModelInput, torch.Tensor]] = []
+    checked = conversation_to_checked_examples(
+        messages, tools, renderer, base_model=base_model, renderer_name=renderer_name
+    )
+    return [(example.model_input, example.weights) for example in checked]
+
+
+def conversation_to_checked_examples(
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None,
+    renderer: Renderer,
+    *,
+    base_model: str | None = None,
+    renderer_name: str | None = None,
+) -> list[CheckedExample]:
+    """Do what :func:`conversation_to_examples` does and compare with inference.
+
+    For a turn with sampled tokens, the rebuilt prompt is compared with the
+    fingerprint that the native transport recorded for the call (see
+    :func:`prompt_fingerprint`). A difference means the model would be trained on
+    a prompt it did not see. That is expected after a dataset transform edited an
+    earlier message, and is a defect otherwise.
+
+    Takes the arguments of :func:`conversation_to_examples`.
+
+    Returns:
+        One :class:`CheckedExample` per example.
+    """
+    examples: list[CheckedExample] = []
     for index, message in enumerate(messages):
         if message.get("role") != "assistant" or message.get(TRAINABLE_KEY, True) is False:
             continue
         history = [
-            strip_reasoning(m) if m.get("role") == "assistant" else dict(m)
+            strip_reasoning(m)
+            if m.get("role") == "assistant" and not m.get(REASONING_SENT_KEY)
+            else dict(m)
             for m in messages[:index]
         ]
         tokens = _sampled_tokens(message, base_model=base_model, renderer_name=renderer_name)
@@ -480,15 +557,18 @@ def conversation_to_examples(
             prompt = renderer.build_generation_prompt(
                 to_renderer_messages(history, tools, renderer)
             )
+            recorded = message[SAMPLED_KEY].get("prompt_sha256")
             model_input = tinker.ModelInput(
                 chunks=[*prompt.chunks, tinker.EncodedTextChunk(tokens=tokens)]
             )
             weights = torch.cat([torch.zeros(prompt.length), torch.ones(len(tokens))])
-            examples.append((model_input, weights))
+            exact = recorded == prompt_fingerprint(prompt) if recorded else None
+            examples.append(CheckedExample(model_input, weights, exact))
             continue
         rendered = to_renderer_messages([*history, message], tools, renderer)
         examples.extend(
-            renderer.build_supervised_examples(
+            CheckedExample(model_input, weights, None)
+            for model_input, weights in renderer.build_supervised_examples(
                 rendered, train_on_what=TrainOnWhat.LAST_ASSISTANT_MESSAGE
             )
         )

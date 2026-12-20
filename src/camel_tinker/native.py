@@ -7,12 +7,14 @@ tinker-cookbook renderer, sample with a :class:`tinker.SamplingClient`, and pars
 the sampled tokens, including tool calls, back into a ``ChatCompletion``.
 
 Each completion carries an extra ``tinker`` field with the renderer name, the base
-model and the exact sampled token ids. The trajectory recorder stores it so the
-trainer can train on exactly the tokens the model produced.
+model, a fingerprint of the prompt and the exact sampled token ids. The trajectory
+recorder stores it so the trainer can train on exactly the tokens the model
+produced and can check that it rebuilds the prompt the model saw.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -25,7 +27,8 @@ from openai.types.chat import ChatCompletion
 from tinker_cookbook.exceptions import RendererError
 from tinker_cookbook.renderers import ParseTermination, Renderer
 
-from .rendering import renderer_message_to_openai, to_renderer_messages
+from .recorder import is_unset
+from .rendering import prompt_fingerprint, renderer_message_to_openai, to_renderer_messages
 
 __all__ = [
     "DEFAULT_MAX_TOKENS",
@@ -50,8 +53,6 @@ _IGNORED_FIELDS = frozenset(
         "store",
         "extra_headers",
         "extra_query",
-        "extra_body",
-        "timeout",
     }
 )
 
@@ -74,6 +75,7 @@ class _PreparedRequest:
     prompt: tinker.ModelInput
     num_samples: int
     params: tinker.SamplingParams
+    timeout: float | None
 
 
 class _NativeEngine:
@@ -88,17 +90,29 @@ class _NativeEngine:
         base_model: str,
         renderer_name: str,
         default_max_tokens: int,
+        timeout: float | None,
     ) -> None:
+        if default_max_tokens < 1:
+            raise ValueError(f"default_max_tokens must be at least 1, got {default_max_tokens}")
+        if timeout is not None and not timeout > 0:
+            raise ValueError(f"timeout must be positive, got {timeout}")
         self.sampling_client = sampling_client
         self.renderer = renderer
         self.model_name = model_name
         self.base_model = base_model
         self.renderer_name = renderer_name
         self.default_max_tokens = default_max_tokens
+        self.timeout = timeout
         self._warned_fields: set[str] = set()
 
+    def _warn_once(self, field: str, message: str, *args: Any) -> None:
+        if field not in self._warned_fields:
+            self._warned_fields.add(field)
+            logger.warning(message, *args)
+
     def prepare(self, kwargs: Mapping[str, Any]) -> _PreparedRequest:
-        request = dict(kwargs)
+        # The OpenAI client's "not given" markers mean the same as a missing field.
+        request = {key: value for key, value in kwargs.items() if not is_unset(value)}
         messages = request.pop("messages", None)
         if not isinstance(messages, Sequence) or not messages:
             raise ValueError("messages must be a non-empty list")
@@ -118,13 +132,34 @@ class _NativeEngine:
                 f"the native Tinker transport supports tool_choice 'auto' only, got {tool_choice!r}"
             )
 
-        num_samples = int(request.pop("n", None) or 1)
-        max_tokens = request.pop("max_completion_tokens", None) or request.pop("max_tokens", None)
-        request.pop("max_tokens", None)
+        n = request.pop("n", None)
+        num_samples = 1 if n is None else int(n)
+        if num_samples < 1:
+            raise ValueError(f"n must be at least 1, got {n!r}")
+        limit, legacy_limit = (
+            request.pop("max_completion_tokens", None),
+            request.pop("max_tokens", None),
+        )
+        max_tokens = limit if limit is not None else legacy_limit
+        max_tokens = self.default_max_tokens if max_tokens is None else int(max_tokens)
+        if max_tokens < 1:
+            raise ValueError(f"max_tokens must be at least 1, got {max_tokens}")
         temperature = request.pop("temperature", None)
         top_p = request.pop("top_p", None)
+        top_k = request.pop("top_k", None)
         seed = request.pop("seed", None)
         stop = request.pop("stop", None)
+        timeout = request.pop("timeout", None)
+        if isinstance(timeout, bool) or not isinstance(timeout, int | float):
+            timeout = self.timeout  # also for client timeout objects, which Tinker cannot use
+        extra_body = request.pop("extra_body", None)
+        if extra_body:
+            self._warn_once(
+                "extra_body",
+                "native Tinker transport ignores extra_body (%s). The renderer sets the "
+                "chat template: to turn thinking on or off, pass renderer_name",
+                ", ".join(sorted(map(str, extra_body))) if isinstance(extra_body, Mapping) else "",
+            )
 
         renderer_stops = self.renderer.get_stop_sequences()
         if stop:
@@ -139,20 +174,26 @@ class _NativeEngine:
             stops = renderer_stops
 
         for field in request:
-            if field not in _IGNORED_FIELDS and field not in self._warned_fields:
-                self._warned_fields.add(field)
-                logger.warning("native Tinker transport ignores request field %r", field)
+            if field not in _IGNORED_FIELDS:
+                self._warn_once(field, "native Tinker transport ignores request field %r", field)
 
         rendered = to_renderer_messages(messages, tools, self.renderer)
         prompt = self.renderer.build_generation_prompt(rendered)
-        params = tinker.SamplingParams(
-            max_tokens=int(max_tokens or self.default_max_tokens),
-            temperature=1.0 if temperature is None else float(temperature),
-            top_p=1.0 if top_p is None else float(top_p),
-            seed=None if seed is None else int(seed),
-            stop=stops,
+        sampling: dict[str, Any] = {
+            "max_tokens": max_tokens,
+            "temperature": 1.0 if temperature is None else float(temperature),
+            "top_p": 1.0 if top_p is None else float(top_p),
+            "seed": None if seed is None else int(seed),
+            "stop": stops,
+        }
+        if top_k is not None:
+            sampling["top_k"] = int(top_k)
+        return _PreparedRequest(
+            prompt=prompt,
+            num_samples=num_samples,
+            params=tinker.SamplingParams(**sampling),
+            timeout=None if timeout is None else float(timeout),
         )
-        return _PreparedRequest(prompt=prompt, num_samples=num_samples, params=params)
 
     def _parse(self, tokens: list[int]) -> tuple[dict[str, Any], ParseTermination | None, int]:
         """Parse sampled tokens; also return the number of unparseable tool calls."""
@@ -206,6 +247,7 @@ class _NativeEngine:
                     "base_model": self.base_model,
                     "renderer": self.renderer_name,
                     "prompt_token_count": prompt_tokens,
+                    "prompt_sha256": prompt_fingerprint(prepared.prompt),
                     "choices": token_records,
                 },
             }
@@ -236,7 +278,9 @@ class _SyncCompletions:
             num_samples=prepared.num_samples,
             sampling_params=prepared.params,
         )
-        return self._engine.to_completion(prepared, future.result())
+        if prepared.timeout is None:
+            return self._engine.to_completion(prepared, future.result())
+        return self._engine.to_completion(prepared, future.result(timeout=prepared.timeout))
 
 
 class _AsyncCompletions:
@@ -251,7 +295,14 @@ class _AsyncCompletions:
             num_samples=prepared.num_samples,
             sampling_params=prepared.params,
         )
-        return self._engine.to_completion(prepared, await future)
+        if prepared.timeout is None:
+            return self._engine.to_completion(prepared, await future)
+
+        async def wait() -> Any:
+            return await future
+
+        response = await asyncio.wait_for(wait(), prepared.timeout)
+        return self._engine.to_completion(prepared, response)
 
 
 class _Chat:
@@ -269,6 +320,7 @@ class _BaseClient:
         base_model: str,
         renderer_name: str,
         default_max_tokens: int = DEFAULT_MAX_TOKENS,
+        timeout: float | None = None,
     ) -> None:
         self._engine = _NativeEngine(
             sampling_client,
@@ -277,6 +329,7 @@ class _BaseClient:
             base_model=base_model,
             renderer_name=renderer_name,
             default_max_tokens=default_max_tokens,
+            timeout=timeout,
         )
         self.beta = _Unsupported("beta")
 
@@ -302,9 +355,10 @@ class TinkerChatClient(_BaseClient):
     Pass it to CAMEL as ``ModelFactory.create(..., client=TinkerChatClient(...))``.
     Supported request fields: ``messages``, ``tools``, ``tool_choice="auto"``,
     ``n``, ``max_tokens``/``max_completion_tokens``, ``temperature``, ``top_p``,
-    ``seed`` and ``stop`` (only with renderers whose stop sequences are strings).
-    Streaming, ``response_format`` and forced tool choice raise
-    :class:`NotImplementedError`.
+    ``top_k``, ``seed``, ``timeout`` (seconds) and ``stop`` (only with renderers
+    whose stop sequences are strings). Streaming, ``response_format`` and forced
+    tool choice raise :class:`NotImplementedError`. Other fields are ignored; the
+    client logs a warning one time for each field that could change the output.
 
     Args:
         sampling_client: A Tinker sampling client for a base model or checkpoint.
@@ -313,6 +367,11 @@ class TinkerChatClient(_BaseClient):
         base_model: Base model whose tokenizer the renderer uses.
         renderer_name: The renderer's registry name, recorded with each completion.
         default_max_tokens: Completion length when a request does not set one.
+        timeout: Seconds to wait for a response when a request sets no ``timeout``.
+            ``None`` waits as long as the Tinker SDK does.
+
+    Raises:
+        ValueError: If ``default_max_tokens`` or ``timeout`` is not positive.
     """
 
     def __init__(
@@ -324,6 +383,7 @@ class TinkerChatClient(_BaseClient):
         base_model: str,
         renderer_name: str,
         default_max_tokens: int = DEFAULT_MAX_TOKENS,
+        timeout: float | None = None,
     ) -> None:
         super().__init__(
             sampling_client,
@@ -332,6 +392,7 @@ class TinkerChatClient(_BaseClient):
             base_model=base_model,
             renderer_name=renderer_name,
             default_max_tokens=default_max_tokens,
+            timeout=timeout,
         )
         self.chat = _Chat(_SyncCompletions(self._engine))
 
@@ -352,6 +413,7 @@ class AsyncTinkerChatClient(_BaseClient):
         base_model: str,
         renderer_name: str,
         default_max_tokens: int = DEFAULT_MAX_TOKENS,
+        timeout: float | None = None,
     ) -> None:
         super().__init__(
             sampling_client,
@@ -360,5 +422,6 @@ class AsyncTinkerChatClient(_BaseClient):
             base_model=base_model,
             renderer_name=renderer_name,
             default_max_tokens=default_max_tokens,
+            timeout=timeout,
         )
         self.chat = _Chat(_AsyncCompletions(self._engine))

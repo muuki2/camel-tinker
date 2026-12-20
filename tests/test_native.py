@@ -5,7 +5,7 @@ import logging
 import pytest
 
 from camel_tinker.native import DEFAULT_MAX_TOKENS, AsyncTinkerChatClient, TinkerChatClient
-from camel_tinker.rendering import to_renderer_messages
+from camel_tinker.rendering import prompt_fingerprint, to_renderer_messages
 
 from .fakes import FakeSamplingClient, decode, encode, fake_renderer
 
@@ -83,6 +83,7 @@ def test_completion_records_sampled_tokens_and_renderer() -> None:
     assert extra["base_model"] == "fake/qwen3"
     assert extra["renderer"] == "qwen3"
     assert extra["prompt_token_count"] == sampler.calls[0].prompt.length
+    assert extra["prompt_sha256"] == prompt_fingerprint(sampler.calls[0].prompt)
     (sampled,) = extra["choices"]
     assert decode(sampled["token_ids"]) == TOOL_CALL_TEXT
     assert sampled["termination"] == "stop_sequence"
@@ -101,16 +102,18 @@ def test_prompt_is_rendered_with_tools_and_default_sampling_params() -> None:
     assert call.num_samples == 1
     assert call.sampling_params.max_tokens == DEFAULT_MAX_TOKENS
     assert call.sampling_params.temperature == 1.0
+    assert call.sampling_params.top_k == -1  # Tinker's value for "no top-k"
     assert call.sampling_params.stop == renderer.get_stop_sequences()
 
 
 def test_sampling_params_are_forwarded() -> None:
     client, sampler = make_client(["a<|im_end|>", "b<|im_end|>"])
     completion = client.chat.completions.create(
-        messages=MESSAGES, n=2, max_tokens=64, temperature=0.2, top_p=0.9, seed=7
+        messages=MESSAGES, n=2, max_tokens=64, temperature=0.2, top_p=0.9, top_k=20, seed=7
     )
     params = sampler.calls[0].sampling_params
     assert (params.max_tokens, params.temperature, params.top_p, params.seed) == (64, 0.2, 0.9, 7)
+    assert params.top_k == 20
     assert sampler.calls[0].num_samples == 2
     assert [c.message.content for c in completion.choices] == ["a", "b"]
 
@@ -228,3 +231,101 @@ def test_unparseable_truncated_response_reports_length() -> None:
     completion = client.chat.completions.create(messages=MESSAGES)
     assert completion.choices[0].finish_reason == "length"
     assert completion.model_dump()["tinker"]["choices"][0]["termination"] is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"max_tokens": 0}, "max_tokens"),
+        ({"max_completion_tokens": 0, "max_tokens": 50}, "max_tokens"),
+        ({"n": 0}, "n must be"),
+        ({"n": -1}, "n must be"),
+    ],
+)
+def test_values_that_cannot_be_sampled_are_refused(kwargs: dict, match: str) -> None:
+    client, sampler = make_client([])
+    with pytest.raises(ValueError, match=match):
+        client.chat.completions.create(messages=MESSAGES, **kwargs)
+    assert sampler.calls == []
+
+
+def test_arguments_that_were_not_given_use_the_defaults() -> None:
+    from openai import NOT_GIVEN
+
+    client, sampler = make_client(["a<|im_end|>"])
+    client.chat.completions.create(
+        messages=MESSAGES, n=NOT_GIVEN, max_tokens=NOT_GIVEN, temperature=NOT_GIVEN, tools=NOT_GIVEN
+    )
+    (call,) = sampler.calls
+    assert (call.num_samples, call.sampling_params.max_tokens) == (1, DEFAULT_MAX_TOKENS)
+    assert call.sampling_params.temperature == 1.0
+
+
+def test_extra_body_warns_one_time_because_it_changes_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, _ = make_client(["a<|im_end|>", "b<|im_end|>"])
+    body = {"chat_template_kwargs": {"enable_thinking": False}}
+    with caplog.at_level(logging.WARNING):
+        client.chat.completions.create(messages=MESSAGES, extra_body=body)
+        client.chat.completions.create(messages=MESSAGES, extra_body=body, extra_headers={"a": "b"})
+    assert caplog.text.count("ignores extra_body (chat_template_kwargs)") == 1
+    assert "renderer_name" in caplog.text
+    assert "extra_headers" not in caplog.text
+
+
+class SlowFuture:
+    """A sample that does not finish; it reports the timeout it was given."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float | None] = []
+
+    def result(self, timeout: float | None = None):
+        self.timeouts.append(timeout)
+        raise TimeoutError
+
+    def __await__(self):
+        return asyncio.sleep(3600).__await__()
+
+
+class SlowSamplingClient:
+    def __init__(self) -> None:
+        self.future = SlowFuture()
+
+    def sample(self, prompt, num_samples, sampling_params):
+        return self.future
+
+
+def slow_client(cls, **kwargs):
+    sampler = SlowSamplingClient()
+    client = cls(
+        sampler,
+        fake_renderer("qwen3"),
+        model_name="m",
+        base_model="fake/qwen3",
+        renderer_name="qwen3",
+        **kwargs,
+    )
+    return client, sampler
+
+
+def test_a_timeout_limits_the_wait_for_a_sample() -> None:
+    client, sampler = slow_client(TinkerChatClient, timeout=30)
+    with pytest.raises(TimeoutError):
+        client.chat.completions.create(messages=MESSAGES)
+    with pytest.raises(TimeoutError):
+        client.chat.completions.create(messages=MESSAGES, timeout=2.5)  # the request wins
+    assert sampler.future.timeouts == [30.0, 2.5]
+
+
+def test_a_timeout_limits_the_wait_for_a_sample_async() -> None:
+    client, _ = slow_client(AsyncTinkerChatClient, timeout=0.01)
+    with pytest.raises(TimeoutError):
+        asyncio.run(client.chat.completions.create(messages=MESSAGES))
+
+
+def test_a_timeout_and_a_default_length_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="timeout"):
+        slow_client(TinkerChatClient, timeout=0)
+    with pytest.raises(ValueError, match="default_max_tokens"):
+        slow_client(TinkerChatClient, default_max_tokens=0)

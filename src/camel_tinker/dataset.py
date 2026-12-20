@@ -24,15 +24,19 @@ import copy
 import json
 import logging
 import os
+import uuid
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .recorder import RECORD_SCHEMA_VERSION, encode_json_line
 from .rendering import (
+    REASONING_SENT_KEY,
     SAMPLED_KEY,
     TRAINABLE_KEY,
+    ConversionError,
     OpenAIMessage,
     OpenAITool,
     assistant_signature,
@@ -65,7 +69,9 @@ class Conversation:
         agent_id: The agent that held it.
         messages: OpenAI-format messages. Assistant messages may carry
             ``"trainable"`` (``False`` excludes the turn from the loss),
-            ``"reasoning_content"`` and ``"tinker_sampled"`` (sampled token ids).
+            ``"reasoning_content"``, ``"reasoning_sent"`` (``True`` if later
+            requests sent the reasoning back to the model) and
+            ``"tinker_sampled"`` (sampled token ids).
         tools: Tool definitions the agent had, in OpenAI format.
         metadata: Provenance: record ids, transports, models and timestamps.
     """
@@ -114,7 +120,8 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     warning. Invalid JSON anywhere else is an error.
     """
     rows: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as handle:
+    # utf-8-sig also reads a file that an editor saved with a byte order mark.
+    with path.open(encoding="utf-8-sig") as handle:
         lines = handle.readlines()
     last = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
     for index, line in enumerate(lines):
@@ -162,12 +169,21 @@ def load_records(paths: PathLike | Iterable[PathLike]) -> list[dict[str, Any]]:
 
 
 def save_conversations(conversations: Iterable[Conversation], path: PathLike) -> None:
-    """Write conversations to a JSONL file, one per line, replacing the file."""
-    target = Path(path)
+    """Write conversations to a JSONL file, one per line, replacing the file.
+
+    The file is replaced only after every conversation is written. If an error
+    occurs, a file that is already at ``path`` stays as it was.
+    """
+    target = Path(os.path.realpath(path))
+    lines = [encode_json_line(conversation.to_dict()) for conversation in conversations]
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", encoding="utf-8") as handle:
-        for conversation in conversations:
-            handle.write(json.dumps(conversation.to_dict(), ensure_ascii=False) + "\n")
+    # Same directory, so that os.replace is one atomic step.
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(b"".join(lines))
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load_conversations(path: PathLike) -> list[Conversation]:
@@ -175,10 +191,23 @@ def load_conversations(path: PathLike) -> list[Conversation]:
     return [Conversation.from_dict(row) for row in _read_jsonl(Path(path))]
 
 
+def _assistant_key(message: Mapping[str, Any]) -> str:
+    """:func:`assistant_signature`, or a plain dump of content it cannot read.
+
+    A turn with a content part that is not text (an image, a refusal) cannot be
+    trained. It must not stop the other conversations from being built.
+    """
+    try:
+        return assistant_signature(message)
+    except ConversionError:
+        parts = [message.get("content"), message.get("tool_calls")]
+        return "raw:" + json.dumps(parts, sort_keys=True, default=str)
+
+
 def _message_signature(message: Mapping[str, Any]) -> tuple[Any, ...]:
     role = message.get("role")
     if role == "assistant":
-        return ("assistant", assistant_signature(message))
+        return ("assistant", _assistant_key(message))
     content = message.get("content")
     text = content if isinstance(content, str) else json.dumps(content, sort_keys=True)
     return (role, (text or "").strip(), message.get("tool_call_id"))
@@ -242,7 +271,8 @@ def _is_malformed(output: _Output) -> bool:
 
 
 def _clean_message(message: Mapping[str, Any]) -> OpenAIMessage:
-    """Keep the fields training uses, in OpenAI format."""
+    """Keep the fields training uses, in OpenAI format. The result shares nothing."""
+    message = copy.deepcopy(dict(message))
     role = message.get("role")
     cleaned: OpenAIMessage = {"role": role, "content": message.get("content") or ""}
     if role == "assistant":
@@ -309,6 +339,14 @@ def _annotate(
             "renderer": sampled.get("renderer"),
             "signature": assistant_signature(message, include_reasoning=True),
         }
+        if sampled.get("prompt_sha256"):
+            message[SAMPLED_KEY]["prompt_sha256"] = sampled["prompt_sha256"]
+
+
+def _order(record: Mapping[str, Any]) -> tuple[str, int]:
+    """Sort key: the start time of the call, then the recorder's write counter."""
+    seq = record.get("seq")
+    return (str(record.get("timestamp") or ""), seq if isinstance(seq, int) else 0)
 
 
 def _episode_to_conversation(
@@ -321,10 +359,13 @@ def _episode_to_conversation(
     produced: dict[str, deque[_Output]] = defaultdict(deque)
     for record in episode[:-1]:
         for output in _outputs(record):
-            produced[assistant_signature(output.message)].append(output)
+            produced[_assistant_key(output.message)].append(output)
     for message in messages:
         if message["role"] == "assistant":
-            queue = produced.get(assistant_signature(message))
+            if message.get("reasoning_content"):
+                # The request carried the reasoning, so the model saw it as history.
+                message[REASONING_SENT_KEY] = True
+            queue = produced.get(_assistant_key(message))
             _annotate(message, queue.popleft() if queue else None, **flags)
 
     if int(last.get("num_choices") or 1) > 1:
@@ -388,6 +429,11 @@ def build_conversations(
         Conversations ordered by first appearance in the records. Conversations
         without any trainable assistant turn are left out.
 
+    Raises:
+        ValueError: If a line of a file other than the last is not a JSON object,
+            or if a record has a newer layout than this version reads.
+        TypeError: If ``transform`` does not return a list of message dicts.
+
     Example:
         >>> def strip_hint(messages):
         ...     for m in messages:
@@ -415,6 +461,12 @@ def build_conversations(
     skipped_errors = duplicates = 0
     seen: set[str] = set()
     for record in records:
+        version = record.get("schema_version")
+        if isinstance(version, int) and version > RECORD_SCHEMA_VERSION:
+            raise ValueError(
+                f"a record has schema_version {version}, but this version of camel-tinker "
+                f"reads schema_version {RECORD_SCHEMA_VERSION} or lower; upgrade camel-tinker"
+            )
         record_id = record.get("record_id")
         if isinstance(record_id, str):
             if record_id in seen:
@@ -437,7 +489,7 @@ def build_conversations(
 
     conversations: list[Conversation] = []
     for (run_id, agent_id), group in groups.items():
-        ordered = sorted(group, key=lambda r: (str(r.get("timestamp")), int(r.get("seq", 0))))
+        ordered = sorted(group, key=_order)
         episodes: list[list[Mapping[str, Any]]] = [[ordered[0]]]
         for record in ordered[1:]:
             if _extends(episodes[-1][-1], record):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import random
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -17,7 +17,7 @@ from tinker_cookbook.supervised.common import compute_mean_nll, datum_from_model
 from .dataset import Conversation
 from .rendering import (
     ConversionError,
-    conversation_to_examples,
+    conversation_to_checked_examples,
     load_renderer,
     resolve_renderer_name,
 )
@@ -31,6 +31,9 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+MIN_CHECKPOINT_TTL_SECONDS = 3600
+"""Shortest checkpoint expiry that Tinker accepts (tinker 0.43.0 documents one hour)."""
 
 
 class TokenBudgetExceeded(RuntimeError):
@@ -60,15 +63,18 @@ class TrainConfig:
         max_length: Skip examples longer than this many tokens. Long examples
             are skipped rather than truncated, so the model never learns cut-off
             turns.
-        lr_schedule: ``"linear"`` decays to zero over the run; ``"constant"``
-            keeps the learning rate fixed.
+        lr_schedule: ``"linear"`` decreases the learning rate by the same amount
+            at each step, from ``learning_rate`` at the first step to
+            ``learning_rate / total_steps`` at the last. ``"constant"`` keeps the
+            learning rate fixed.
         loss_reduction: ``"mean"`` normalizes each example's weights to sum to 1
             (tinker-cookbook's default for supervised learning); ``"none"`` sums
             the loss over tokens.
         seed: Seed for the split, shuffling and LoRA initialization.
         checkpoint_name: Name of the saved sampler checkpoint; defaults to a
             timestamped name.
-        checkpoint_ttl_seconds: Expiry of the saved checkpoint; ``None`` keeps it.
+        checkpoint_ttl_seconds: Expiry of the saved checkpoint in seconds, at
+            least 3600 (Tinker's minimum). ``None`` keeps the checkpoint.
     """
 
     base_model: str
@@ -106,6 +112,15 @@ class TrainConfig:
             raise ValueError(f"unknown lr_schedule {self.lr_schedule!r}")
         if self.loss_reduction not in ("mean", "none"):
             raise ValueError(f"unknown loss_reduction {self.loss_reduction!r}")
+        ttl = self.checkpoint_ttl_seconds
+        if ttl is not None and ttl < MIN_CHECKPOINT_TTL_SECONDS:
+            # Tinker would reject the value when the checkpoint is saved, after
+            # the whole run is paid for.
+            raise ValueError(
+                f"checkpoint_ttl_seconds must be at least {MIN_CHECKPOINT_TTL_SECONDS}, got {ttl}"
+            )
+        if self.checkpoint_name is not None and not self.checkpoint_name.strip():
+            raise ValueError("checkpoint_name must not be empty")
 
 
 @dataclass(frozen=True)
@@ -113,6 +128,15 @@ class TrainingPlan:
     """What a training run will do and cost, computed without calling Tinker.
 
     Token counts are model-input tokens, the unit Tinker bills for training.
+
+    ``num_exact_examples`` and ``num_prompt_mismatches`` compare the examples with
+    inference, for the examples that will be sent to Tinker (training and
+    validation). An example is exact if its prompt has the fingerprint that the
+    native transport recorded for the call and its turn is the sampled tokens. A
+    prompt mismatch means the model would be trained on a prompt that it did not
+    see. That is expected if a dataset transform edited an earlier message. An
+    example in neither count has nothing to compare with: its record has no
+    fingerprint (the OpenAI transport), or its turn was re-rendered from text.
     """
 
     base_model: str
@@ -130,6 +154,8 @@ class TrainingPlan:
     batch_size: int
     steps_per_epoch: int
     max_train_tokens: int
+    num_exact_examples: int = 0
+    num_prompt_mismatches: int = 0
 
     @property
     def total_steps(self) -> int:
@@ -159,7 +185,10 @@ class TrainingPlan:
             f"{self.epochs} epoch(s) x {self.steps_per_epoch} step(s) of up to "
             f"{self.batch_size} examples = {self.planned_tokens} tokens; cap "
             f"{self.max_train_tokens} ({'within' if self.within_budget else 'OVER'} budget). "
-            f"Renderer: {self.renderer_name}."
+            f"Renderer: {self.renderer_name}. Compared with inference: "
+            f"{self.num_exact_examples} of "
+            f"{self.num_train_examples + self.num_validation_examples} examples are exact, "
+            f"{self.num_prompt_mismatches} have a different prompt."
         )
 
 
@@ -209,17 +238,26 @@ def _split(
     return train, held
 
 
+@dataclass
+class _Datums:
+    """The examples of some conversations, ready for Tinker, with what was left out."""
+
+    datums: list[tinker.Datum] = field(default_factory=list)
+    skipped: int = 0
+    exact: int = 0
+    prompt_mismatches: int = 0
+
+
 def _datums(
     conversations: Sequence[Conversation],
     renderer: Renderer,
     config: TrainConfig,
     renderer_name: str,
-) -> tuple[list[tinker.Datum], int]:
-    datums: list[tinker.Datum] = []
-    skipped = 0
+) -> _Datums:
+    out = _Datums()
     for conversation in conversations:
         try:
-            examples = conversation_to_examples(
+            examples = conversation_to_checked_examples(
                 conversation.messages,
                 conversation.tools,
                 renderer,
@@ -230,22 +268,24 @@ def _datums(
             logger.warning(
                 "skipping run %r agent %r: %s", conversation.run_id, conversation.agent_id, exc
             )
-            skipped += conversation.num_trainable_turns
+            out.skipped += conversation.num_trainable_turns
             continue
-        for model_input, weights in examples:
+        for model_input, weights, exact in examples:
             if config.max_length is not None and model_input.length > config.max_length:
-                skipped += 1
+                out.skipped += 1
                 continue
             datum = datum_from_model_input_weights(
                 model_input, weights, reduction=config.loss_reduction
             )
             if not any(w > 0 for w in datum.loss_fn_inputs["weights"].data):
-                skipped += 1
+                out.skipped += 1
                 continue
-            datums.append(datum)
-    if skipped:
-        logger.warning("skipped %d examples (too long, unconvertible or without loss)", skipped)
-    return datums, skipped
+            out.datums.append(datum)
+            out.exact += exact is True
+            out.prompt_mismatches += exact is False
+    if out.skipped:
+        logger.warning("skipped %d examples (too long, unconvertible or without loss)", out.skipped)
+    return out
 
 
 def _tokens(datums: Iterable[tinker.Datum]) -> int:
@@ -265,8 +305,24 @@ def _prepare(
     train_conversations, val_conversations = _split(
         conversations, config.validation_split, config.seed
     )
-    train_datums, skipped_train = _datums(train_conversations, renderer, config, renderer_name)
-    val_datums, skipped_val = _datums(val_conversations, renderer, config, renderer_name)
+    train = _datums(train_conversations, renderer, config, renderer_name)
+    val = _datums(val_conversations, renderer, config, renderer_name)
+    train_datums, val_datums = train.datums, val.datums
+    if config.validation_split > 0 and not val_datums:
+        logger.warning(
+            "validation_split is %s, but there is no validation example: the split needs "
+            "two or more conversations, and the held-out ones must give an example",
+            config.validation_split,
+        )
+    mismatches = train.prompt_mismatches + val.prompt_mismatches
+    if mismatches:
+        logger.warning(
+            "%d of %d examples have a prompt that differs from the prompt the model saw "
+            "at inference. This is expected if a transform edited earlier messages. If "
+            "not, the history was not rebuilt as the model saw it.",
+            mismatches,
+            len(train_datums) + len(val_datums),
+        )
     plan = TrainingPlan(
         base_model=config.base_model,
         renderer_name=renderer_name,
@@ -275,7 +331,7 @@ def _prepare(
         num_validation_conversations=len(val_conversations),
         num_train_examples=len(train_datums),
         num_validation_examples=len(val_datums),
-        num_skipped_examples=skipped_train + skipped_val,
+        num_skipped_examples=train.skipped + val.skipped,
         train_tokens_per_epoch=_tokens(train_datums),
         trained_tokens_per_epoch=_trained_tokens(train_datums),
         validation_tokens_per_epoch=_tokens(val_datums),
@@ -283,6 +339,8 @@ def _prepare(
         batch_size=config.batch_size,
         steps_per_epoch=math.ceil(len(train_datums) / config.batch_size),
         max_train_tokens=config.max_train_tokens,
+        num_exact_examples=train.exact + val.exact,
+        num_prompt_mismatches=mismatches,
     )
     return plan, train_datums, val_datums
 
@@ -310,9 +368,12 @@ def train(
         conversations: Output of :func:`camel_tinker.build_conversations`.
         config: Training settings, including the token cap.
         dry_run: Build the examples and report counts without calling Tinker.
-            Loads the tokenizer (a free download from the Hugging Face Hub).
-        service_client: Tinker service client to use; created from the
-            ``TINKER_API_KEY`` environment variable when omitted.
+            Loads the tokenizer (a free download from the Hugging Face Hub). A
+            dry run raises neither error below: read ``plan.within_budget`` and
+            ``plan.num_train_examples`` instead.
+        service_client: Tinker service client to use. When omitted, the Tinker
+            SDK creates one. It reads the key from the ``TINKER_API_KEY``
+            environment variable, or else from the credentials its login stored.
         renderer: Renderer to use instead of loading one; it must be the
             renderer named by ``config.renderer_name`` (or the recommended one).
 
@@ -323,6 +384,8 @@ def train(
         TokenBudgetExceeded: If the run would exceed ``config.max_train_tokens``.
             Raised before any training call.
         ValueError: If there is nothing to train on.
+        Exception: An error of a Tinker call during training is raised as it is.
+            No checkpoint is saved then, and the tokens already sent are spent.
     """
     conversation_list = list(conversations)
     plan, train_datums, val_datums = _prepare(conversation_list, config, renderer)
@@ -357,10 +420,41 @@ def train(
             )
         result.tokens_used += tokens
 
+    try:
+        _run(config, plan, result, training_client, train_datums, val_datums, spend)
+    except Exception:
+        logger.error(
+            "training stopped after %d of %d steps and %d tokens; no checkpoint was saved",
+            len(result.metrics),
+            plan.total_steps,
+            result.tokens_used,
+        )
+        raise
+
+    name = config.checkpoint_name or "camel-tinker-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    saved = training_client.save_weights_for_sampler(
+        name, ttl_seconds=config.checkpoint_ttl_seconds
+    ).result()
+    result.sampler_path = str(saved.path)
+    logger.info("saved sampler checkpoint %s", result.sampler_path)
+    return result
+
+
+def _run(
+    config: TrainConfig,
+    plan: TrainingPlan,
+    result: TrainResult,
+    training_client: Any,
+    train_datums: Sequence[tinker.Datum],
+    val_datums: Sequence[tinker.Datum],
+    spend: Callable[[int], None],
+) -> None:
+    """Run every epoch; add each step's metrics to ``result``."""
     step = 0
     for epoch in range(config.epochs):
         order = list(train_datums)
-        random.Random(config.seed + epoch).shuffle(order)
+        # A string seed keeps the orders of (seed 0, epoch 1) and (seed 1, epoch 0) apart.
+        random.Random(f"{config.seed}:{epoch}").shuffle(order)
         for batch in _batches(order, config.batch_size):
             spend(_tokens(batch))
             progress = step / plan.total_steps
@@ -399,11 +493,3 @@ def train(
             val_nll = compute_mean_nll(logprobs, weights)
             result.validation.append({"epoch": epoch, "validation_nll": val_nll})
             logger.info("epoch %d: validation_nll=%.4f", epoch, val_nll)
-
-    name = config.checkpoint_name or "camel-tinker-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    saved = training_client.save_weights_for_sampler(
-        name, ttl_seconds=config.checkpoint_ttl_seconds
-    ).result()
-    result.sampler_path = str(saved.path)
-    logger.info("saved sampler checkpoint %s", result.sampler_path)
-    return result

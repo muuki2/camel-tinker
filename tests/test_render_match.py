@@ -13,8 +13,20 @@ import pytest
 from camel.agents import ChatAgent
 from camel.toolkits import FunctionTool
 
-from camel_tinker import TrajectoryRecorder, build_conversations, create_tinker_model
-from camel_tinker.rendering import SAMPLED_KEY, conversation_to_examples
+from camel_tinker import (
+    TrainConfig,
+    TrajectoryRecorder,
+    build_conversations,
+    create_tinker_model,
+    train,
+)
+from camel_tinker.native import TinkerChatClient
+from camel_tinker.rendering import (
+    REASONING_SENT_KEY,
+    SAMPLED_KEY,
+    conversation_to_checked_examples,
+    conversation_to_examples,
+)
 
 from .agent_helpers import QUESTION, SYSTEM_PROMPT, add
 from .fakes import FakeSamplingClient, decode, encode, fake_renderer
@@ -196,3 +208,93 @@ def test_training_stays_exact_when_camel_reorders_the_history(tmp_path: Path) ->
 def test_a_step_with_two_tool_rounds_stays_one_conversation(tmp_path: Path) -> None:
     _, conversations = run_two_round_agent(tmp_path)
     assert len(conversations) == 1
+
+
+# --- The package checks the match itself, for each training run. ---
+
+
+def plan_for(conversations: list, renderer_name: str):
+    config = TrainConfig(
+        base_model="fake/qwen3", renderer_name=renderer_name, max_train_tokens=1_000_000
+    )
+    return train(conversations, config, dry_run=True, renderer=fake_renderer(renderer_name)).plan
+
+
+@pytest.mark.parametrize("renderer_name", sorted(SCRIPTS))
+def test_the_training_plan_reports_that_every_example_is_exact(
+    renderer_name: str, tmp_path: Path
+) -> None:
+    _, conversation = run_agent(renderer_name, tmp_path)
+    plan = plan_for([conversation], renderer_name)
+    assert (plan.num_train_examples, plan.num_exact_examples) == (4, 4)
+    assert plan.num_prompt_mismatches == 0
+    assert "4 of 4 examples are exact, 0 have a different prompt" in plan.summary()
+
+
+def test_the_training_plan_reports_prompts_that_differ_from_inference(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, conversation = run_agent("qwen3_instruct", tmp_path)
+    # A transform that edits the system prompt changes every prompt, on purpose.
+    conversation.messages[0]["content"] += " Be brief."
+    with caplog.at_level("WARNING"):
+        plan = plan_for([conversation], "qwen3_instruct")
+    assert (plan.num_train_examples, plan.num_exact_examples) == (4, 0)
+    assert plan.num_prompt_mismatches == 4
+    assert "4 of 4 examples have a prompt that differs" in caplog.text
+
+
+def test_the_reordered_history_of_camel_still_gives_exact_examples(tmp_path: Path) -> None:
+    _, conversations = run_two_round_agent(tmp_path)
+    plan = plan_for(conversations, "qwen3_instruct")
+    assert (plan.num_train_examples, plan.num_exact_examples) == (4, 4)
+    assert plan.num_prompt_mismatches == 0
+
+
+def test_examples_without_a_recorded_prompt_are_not_counted_as_exact(tmp_path: Path) -> None:
+    _, conversation = run_agent("qwen3_instruct", tmp_path)
+    for message in conversation.messages:
+        message.pop(SAMPLED_KEY, None)  # as the openai transport records it
+    plan = plan_for([conversation], "qwen3_instruct")
+    assert (plan.num_train_examples, plan.num_exact_examples) == (4, 0)
+    assert plan.num_prompt_mismatches == 0
+
+
+def test_reasoning_that_a_caller_sends_back_stays_in_the_training_prompt(tmp_path: Path) -> None:
+    """CAMEL drops earlier reasoning. A caller that keeps it must be trained the same way."""
+    renderer_name = "qwen3_5_preserve_thinking"
+    script = ["Add them.\n</think>\n\nFive.<|im_end|>", "One more.\n</think>\n\nSix.<|im_end|>"]
+    sampler = FakeSamplingClient(script)
+    recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    client = recorder.wrap(
+        TinkerChatClient(
+            sampler,
+            fake_renderer(renderer_name),
+            model_name="fake/qwen3",
+            base_model="fake/qwen3",
+            renderer_name=renderer_name,
+        ),
+        transport="native",
+    )
+    messages: list = [{"role": "user", "content": "What is 2+3?"}]
+    first = client.chat.completions.create(messages=messages).choices[0].message
+    assert (first.content, first.reasoning_content) == ("Five.", "Add them.")
+    messages += [
+        {"role": "assistant", "content": first.content, "reasoning_content": "Add them."},
+        {"role": "user", "content": "And plus 1?"},
+    ]
+    client.chat.completions.create(messages=messages)
+    assert "Add them." in decode(sampler.calls[1].prompt.to_ints())  # the model saw it
+
+    (conversation,) = build_conversations(recorder.path)
+    assert conversation.messages[1][REASONING_SENT_KEY] is True
+    examples = conversation_to_checked_examples(
+        conversation.messages,
+        conversation.tools,
+        fake_renderer(renderer_name),
+        base_model="fake/qwen3",
+        renderer_name=renderer_name,
+    )
+    assert [e.exact for e in examples] == [True, True]
+    for example, call, text in zip(examples, sampler.calls, script, strict=True):
+        assert example.model_input.to_ints() == call.prompt.to_ints() + encode(text)

@@ -1,4 +1,5 @@
 import itertools
+import logging
 import math
 from typing import Any
 
@@ -10,7 +11,7 @@ from camel_tinker.backend import create_tinker_model
 from camel_tinker.dataset import Conversation
 from camel_tinker.trainer import TokenBudgetExceeded, TrainConfig, train
 
-from .fakes import FakeServiceClient, decode, fake_renderer
+from .fakes import FakeServiceClient, FakeTrainingClient, decode, fake_renderer
 
 TOOLS = [
     {
@@ -171,7 +172,7 @@ def test_loss_is_on_assistant_tokens_only() -> None:
         assert len(targets) == len(weights) == datum.model_input.length
         trained.append(decode([int(t) for t, w in zip(targets, weights, strict=True) if w > 0]))
         assert sum(weights) == pytest.approx(1.0)  # "mean" reduction
-    assert trained == [
+    assert sorted(trained) == [
         '<tool_call>\n{"name": "add", "arguments": {"a": 7, "b": 1}}\n</tool_call><|im_end|>',
         "The answer is 8.<|im_end|>",
     ]
@@ -228,6 +229,8 @@ def test_nothing_to_train_is_an_error() -> None:
         {"max_length": 1},
         {"lr_schedule": "cosine"},
         {"loss_reduction": "sum"},
+        {"checkpoint_ttl_seconds": 600},  # Tinker's minimum is one hour
+        {"checkpoint_name": " "},
     ],
 )
 def test_invalid_config(overrides: dict) -> None:
@@ -250,3 +253,65 @@ def test_default_renderer_comes_from_the_model_registry(monkeypatch: pytest.Monk
     )
     assert result.renderer_name == "qwen3_instruct"
     assert loaded == [("Qwen/Qwen3-4B-Instruct-2507", "qwen3_instruct")]
+
+
+def test_the_shortest_checkpoint_expiry_tinker_accepts_is_passed_on() -> None:
+    _, service = run([conversation(0)], config(checkpoint_ttl_seconds=3600))
+    assert service.training_clients[0].saved[0][1] == 3600
+
+
+def order_of_examples(batch: list[tinker.Datum]) -> list[list[int]]:
+    return [datum.model_input.to_ints() for datum in batch]
+
+
+def test_each_seed_and_epoch_has_its_own_order() -> None:
+    conversations = [conversation(i) for i in range(10)]
+    _, first = run(conversations, config(seed=0, epochs=2, batch_size=100))
+    _, second = run(conversations, config(seed=1, epochs=1, batch_size=100))
+    seed_0_epoch_1 = order_of_examples(first.training_clients[0].forward_backward_calls[1])
+    seed_1_epoch_0 = order_of_examples(second.training_clients[0].forward_backward_calls[0])
+    assert sorted(seed_0_epoch_1) == sorted(seed_1_epoch_0)
+    assert seed_0_epoch_1 != seed_1_epoch_0
+
+    _, again = run(conversations, config(seed=0, epochs=2, batch_size=100))
+    assert seed_0_epoch_1 == order_of_examples(again.training_clients[0].forward_backward_calls[1])
+
+
+def test_a_validation_split_without_validation_examples_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        result, _ = run([conversation(0)], config(validation_split=0.5), dry_run=True)
+    assert result.plan.num_validation_examples == 0
+    assert "there is no validation example" in caplog.text
+
+
+def test_an_error_of_tinker_during_training_is_raised_and_nothing_is_saved(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = FakeTrainingClient.forward_backward
+
+    def fail_on_the_third_step(self: FakeTrainingClient, data: Any, loss_fn: str, **kwargs: Any):
+        if len(self.forward_backward_calls) == 2:
+            raise RuntimeError("tinker is not reachable")
+        return original(self, data, loss_fn, **kwargs)
+
+    monkeypatch.setattr(FakeTrainingClient, "forward_backward", fail_on_the_third_step)
+    service = FakeServiceClient()
+    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match="not reachable"):
+        train(
+            [conversation(i) for i in range(6)],
+            config(batch_size=2),
+            service_client=service,
+            renderer=fake_renderer(RENDERER),
+        )
+    assert service.training_clients[0].saved == []
+    assert "training stopped after 2 of 6 steps" in caplog.text
+    assert "no checkpoint was saved" in caplog.text
+
+
+def test_examples_from_hand_written_conversations_have_nothing_to_compare_with() -> None:
+    result, _ = run([conversation(0)], config(), dry_run=True)
+    assert result.plan.num_train_examples == 2
+    assert (result.plan.num_exact_examples, result.plan.num_prompt_mismatches) == (0, 0)
+    assert "0 of 2 examples are exact, 0 have a different prompt" in result.plan.summary()
