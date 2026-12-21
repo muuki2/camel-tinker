@@ -6,6 +6,8 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 
 - `TrainConfig.resume_from`. A run can train the adapter of an earlier
@@ -29,6 +31,18 @@ This file records all important changes to this project. The format follows
 - The docs give the results of the live tests for two models, and they say that
   Tinker does not sample from `Qwen/Qwen3-8B`.
 - The examples in the docstrings name `Qwen/Qwen3.5-4B`.
+
+### Known issues
+
+The known issues of version 0.1.0 apply to this version too, with these
+changes:
+
+- `train` can continue from a checkpoint. It cannot continue a run that stopped
+  before the end.
+- The live tests ran with two models, `Qwen/Qwen3.5-4B` and
+  `Qwen/Qwen4-35B-A3B`.
+- For `Qwen/Qwen4-35B-A3B`, the two transports declare a tool in the same form.
+  The difference is known for `Qwen/Qwen3.5-4B`.
 
 ## [0.1.0] - 2026-12-21
 
@@ -120,5 +134,6 @@ This is the first version.
   `"openai"` transport again, so this newline affects that data. The native
   transport is not affected.
 
-[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/muuki2/camel-tinker/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/muuki2/camel-tinker/releases/tag/v0.1.0

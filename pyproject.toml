@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "camel-tinker"
-version = "0.1.0"
+version = "0.2.0"
 description = "Run CAMEL-AI agents on Tinker models, record their trajectories, and LoRA fine-tune on them."
 readme = "README.md"
 # tinker and tinker-cookbook require Python 3.11 or newer.

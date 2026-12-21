@@ -63,7 +63,7 @@ This document uses these terms:
    This command installs the newest code. To install a release, add its tag:
 
    ```bash
-   pip install "camel-tinker @ git+https://github.com/muuki2/camel-tinker@v0.1.0"
+   pip install "camel-tinker @ git+https://github.com/muuki2/camel-tinker@v0.2.0"
    ```
 
    To install from a local copy, use `pip install -e .` in the repository.
