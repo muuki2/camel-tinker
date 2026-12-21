@@ -254,8 +254,10 @@ def to_renderer_messages(
     """Convert an OpenAI-format conversation to renderer messages.
 
     A leading system message is merged with the tool definitions through
-    ``renderer.create_conversation_prefix_with_tools``, which is how the model was
-    taught to see tools. Assistant ``reasoning_content`` becomes a thinking part.
+    ``renderer.create_conversation_prefix_with_tools``. This is the tinker-cookbook
+    form of a tool declaration: the function object only, without the OpenAI
+    ``{"type": "function"}`` wrapper and without ``strict``. Inference and training
+    both use it. Assistant ``reasoning_content`` becomes a thinking part.
     Tool results get their function name from the matching tool call, since some
     renderers need it and CAMEL does not send it.
 

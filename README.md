@@ -72,8 +72,11 @@ This document uses these terms:
 2. Put your API key in the environment:
 
    ```bash
-   export TINKER_API_KEY=...
+   export TINKER_API_KEY=tml-...
    ```
+
+   A Tinker API key starts with `tml-`. Make sure that the value contains this
+   prefix. The Tinker SDK refuses a value that does not have it.
 
    The `"openai"` transport reads the key from this variable. For the native
    transport and for `train`, the Tinker SDK reads the key. The SDK uses this
@@ -373,15 +376,28 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
 
 - **Training data from the `"openai"` transport can be different from
   inference.** The endpoint returns only text. Thus, `train` renders these
-  turns again with the tinker-cookbook renderer. For Qwen3 thinking models,
-  tinker-cookbook adds one newline more than the Hugging Face template. We
-  found this in versions 0.8.2 and 0.8.4.
-  This newline comes before a tool call that follows reasoning. The trained
-  model then learns a format that the model did not write. For more data, see
-  `docs/api-notes.md`. If you train on the records, use the native transport.
-- **Tool calls through the `"openai"` transport are not verified.** Tinker
-  documents them, but no test has run them on the live service with this
-  package. `tests/test_live.py` contains this test.
+  turns again with the tinker-cookbook renderer. We found two differences:
+  - For Qwen3 thinking models, tinker-cookbook adds one newline more than the
+    Hugging Face template. We found this in versions 0.8.2 and 0.8.4. This
+    newline comes before a tool call that follows reasoning. The trained model
+    then learns a format that the model did not write.
+  - The endpoint and the tinker-cookbook renderer declare a tool differently.
+    In the live test, the endpoint counted 9 more prompt tokens than the
+    renderer for the same request with one tool. Thus, the training prompt is
+    not the prompt that the endpoint used.
+
+  For more data, see `docs/api-notes.md`. If you train on the records, use the
+  native transport.
+- **The two transports do not give the model the same prompt for a request
+  with tools.** The cause is the tool declaration, see above. A checkpoint
+  that you trained on native records thus gets a different tool declaration
+  through the `"openai"` transport. In the live test, such a checkpoint called
+  the tool correctly through the two transports. If you can, record and use a
+  checkpoint with the same transport.
+- **The live tests ran with one model.** On 2026-12-21, the live tests passed
+  with `Qwen/Qwen3.5-4B` on the two transports. These tests include tool calls
+  through the `"openai"` transport. No other model was tested on the live
+  service. For the results, see "Live test results" in `docs/api-notes.md`.
 - **The native transport supports only the parts of the OpenAI API that agents
   use.**
   - It supports `n`, `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`,
@@ -394,6 +410,11 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
     of these fields.
   - The renderer sets the chat template. To set thinking on or off, select a
     renderer with `renderer_name=`, for example `qwen3_disable_thinking`.
+  - It does not parse a response that stopped at `max_tokens`. The full text
+    of that response is in `content`, and `finish_reason` is `"length"`. For a
+    thinking model, this text can be the reasoning, with or without the
+    `<think>` tags. Thus, set `max_tokens` high enough for the reasoning and
+    the answer.
 - **camel-tinker supports only text.** For image content and audio content,
   the native transport raises `ConversionError`. `train` does not use a
   conversation that contains such content, and it logs a warning.
@@ -450,6 +471,14 @@ TINKER_BASE_MODEL=Qwen/Qwen3.5-4B pytest tests/test_live.py --run-live -s
 One run samples a small number of short responses. It trains one LoRA adapter
 of rank 4 with a maximum of 20,000 training tokens. The checkpoint expires
 after one hour.
+
+On 2026-12-21, the four live tests passed with `Qwen/Qwen3.5-4B`. That run
+sampled 10 responses and trained on 1,707 tokens. It took less than two
+minutes.
+
+The test configuration removes the value of `TINKER_API_KEY` from the test
+reports. With `-s`, pytest does not capture the output of a test. Thus, do not
+print the key in a test.
 
 ## Report a problem
 

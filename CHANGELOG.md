@@ -68,6 +68,8 @@ This is the first version, 0.1.0.
   makes sure that the training examples and the inference prompts are the same,
   token by token. This test uses the Qwen3 renderers and the Qwen3.5 renderers.
 - Live tests. They run only with `--run-live`.
+  - On 2026-12-21, they passed on the Tinker service with `Qwen/Qwen3.5-4B`.
+  - The test configuration removes the API key from the test reports.
 - `docs/api-notes.md`. It lists the dependency APIs that camel-tinker uses, as
   we verified them.
 
@@ -77,7 +79,9 @@ This is the first version, 0.1.0.
   this limit.
 - `train` always starts from the base model. It cannot continue from a
   checkpoint.
-- The live tests did not run yet. See "Not verified" in `docs/api-notes.md`.
+- The live tests ran with one model only. They do not operate the asynchronous
+  client, the validation pass of `train`, or training on records from the
+  `"openai"` transport. See "Live test results" in `docs/api-notes.md`.
 - camel-ai 0.2.90 changes the order of the history after a step with two or
   more tool rounds. `build_conversations` then makes two conversations for that
   agent. The training data stays the same as the data that the model saw.

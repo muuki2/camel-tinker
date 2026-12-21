@@ -5,12 +5,16 @@ This file lists the parts of the dependencies that camel-tinker uses. On
 On 2026-12-20, we examined the items again that have this date. If you upgrade
 one of these packages, examine these items again.
 
+On 2026-12-21, we ran the live tests on the Tinker service. For the results,
+see [Live test results](#live-test-results-2026-12-21).
+
 Each item that comes from the original list of assumptions has one of these
 labels:
 
 - **Assumption: correct.** The source code agrees with the assumption.
 - **Assumption: incorrect.** The source code does not agree. The item gives
   the correct data.
+- **Verified on the live service.** The live tests of 2026-12-21 showed it.
 - **Not verified.** A test needs a Tinker API key. We did not do this test.
 
 ## Versions
@@ -151,6 +155,10 @@ Files:
   - camel-tinker gives no `api_key` to the SDK. Thus, this rule applies to the
     native transport and to `train`. Only the `"openai"` transport reads the
     variable itself, and it has no other source.
+  - **Verified on the live service.** The SDK accepts a key that starts with
+    `tml-`, or a JWT. For a different value, `ServiceClient()` raises
+    `TinkerError` and sends no request. For a key that Tinker refuses, the
+    first call raises `AuthenticationError` with HTTP status 401.
   - The default base URL is
     `https://tinker.thinkingmachines.dev/services/tinker-prod`.
 - **`create_lora_training_client`.** **Assumption: correct.**
@@ -177,10 +185,12 @@ Files:
   - Signature: `save_weights_for_sampler(name, ttl_seconds=None,
     user_metadata=None)`.
   - It returns a future. The result has `.path`, in the format
-    `tinker://<run>/sampler_weights/<name>`.
+    `tinker://<run>/sampler_weights/<name>`. On the live service, `<run>` had
+    the form `<session ID>:train:0`.
   - The SDK documentation says that `ttl_seconds` must be between 3600 (one
     hour) and 10 years. `TrainConfig` refuses a smaller value, because Tinker
     would refuse it only after the training run.
+  - **Verified on the live service.** Tinker accepts `ttl_seconds=3600`.
 - **`save_weights_and_get_sampling_client`.** **Assumption: incorrect.**
   - It returns a future of a `SamplingClient`. It does not return a path.
   - The SDK marks its `name` argument as deprecated, and the function ignores
@@ -193,6 +203,9 @@ Files:
     `.result(timeout=None)` and `__await__`.
   - The SDK marks `sample_async` as deprecated. Use
     `await sampling_client.sample(...)`.
+  - **Verified on the live service.** The synchronous call works with
+    `top_k` and with a time limit. Each complete response ended with the stop
+    token of the renderer. The asynchronous call is not verified.
 - **`SamplingParams`.**
   - Fields: `max_tokens=None`, `seed=None`, `stop=None`, `temperature=1`,
     `top_k=-1`, `top_p=1`.
@@ -218,9 +231,9 @@ Files:
     `<base URL>`. Thus, `TINKER_OPENAI_BASE_URL` can replace the default.
 - **Authentication.** **Assumption: correct.** The header is
   `Authorization: Bearer $TINKER_API_KEY`.
-- **Model name.** The value of `model` is a sampler checkpoint path.
-  `GET /models` lists a maximum of 20 of your models that have a sampler
-  checkpoint.
+- **Model name.** **Verified on the live service.** The value of `model` is a
+  sampler checkpoint path. `GET /models` lists a maximum of 20 of your models
+  that have a sampler checkpoint.
 - **Base model names as `model`.** **Not verified.** The documentation does
   not say if the endpoint accepts them.
 - **Routes.** **Assumption: correct.** The endpoint has
@@ -231,13 +244,21 @@ Files:
     `none`, `auto`, `required`, or a named function.
   - Assistant messages have `tool_calls`. Tool messages have `tool_call_id`.
   - The endpoint refuses the `developer` and `function` roles.
-- **Tool calls on the live service.** **Not verified.** The test
-  `tests/test_live.py::test_openai_endpoint_passes_tool_calls_through`
+- **Tool calls on the live service.** **Verified on the live service.** The
+  test `tests/test_live.py::test_openai_endpoint_passes_tool_calls_through`
   examines this.
+  - With `tool_choice="required"`, the endpoint returned `tool_calls`.
+  - The ID of a tool call had the form `functions.add:0`.
+  - The message had `content: null`. The reasoning was in a
+    `reasoning_content` field.
+  - A CAMEL agent on the `"openai"` transport completed a step with a tool:
+    one response with a tool call, then one response with the answer.
 - **Chat template.** The documentation does not identify the chat template of
   the server. The tinker-cookbook Qwen3 renderer says that it agrees with the
   Hugging Face template. Other sources say that the endpoint uses that
-  template.
+  template. On the live service, the endpoint did not count the same number of
+  prompt tokens as the tinker-cookbook renderer. See
+  [Tool declaration difference](#tool-declaration-difference).
 
 ## tinker-cookbook (0.8.2)
 
@@ -338,6 +359,91 @@ How camel-tinker prevents the effect:
   again, and the difference affects them.
 - `tests/test_rendering.py` contains an xfail test for this difference. When
   tinker-cookbook corrects the renderer, this test passes.
+
+### Tool declaration difference
+
+We found this difference on 2026-12-21, with `Qwen/Qwen3.5-4B` and one tool.
+
+The tinker-cookbook renderers write each tool into the system message as the
+function object only:
+
+    {"name": "add", "description": "...", "parameters": {...}}
+
+The Hugging Face template writes each tool as the caller gives it. For a tool
+in the OpenAI format, this is the full object:
+
+    {"type": "function", "function": {"name": "add", "description": "...", "strict": true, "parameters": {...}}}
+
+We counted the prompt tokens of two requests from the live tests:
+
+| Request | tinker-cookbook `qwen3_5` | Tinker OpenAI-compatible endpoint | Hugging Face template, full object | Hugging Face template, full object without `strict` | Hugging Face template, function object only |
+| --- | --- | --- | --- | --- | --- |
+| System message, question, one tool | 322 | 331 | 336 | 331 | 322 |
+| The same, plus the tool call and the tool result | 379 | 388 | 393 | 388 | 379 |
+
+What the table shows:
+
+- With the function object only, the Hugging Face template gives the same text
+  as the `qwen3_5` renderer, for the two requests.
+- The counts of the endpoint agree with the full object without the `strict`
+  field. We did not see the prompt of the server. Thus, this is a conclusion
+  from the counts.
+
+The effect:
+
+- The native transport is not affected. Inference and training use the same
+  renderer, and the plan compares the two prompts.
+- For records from the `openai` transport, training does not make the prompt
+  that the server used. The two prompts declare the tool differently.
+- A checkpoint from native records gets a different tool declaration when you
+  use it through the `openai` transport. In the live test, such a checkpoint
+  called the tool correctly through that transport.
+
+## Live test results (2026-12-21)
+
+We ran `tests/test_live.py` one time with `Qwen/Qwen3.5-4B`, on Python 3.12
+with the versions in the [Versions](#versions) table. The four tests passed in
+106 seconds.
+
+The run sampled 10 responses and trained one step:
+
+- Sampling: approximately 3,200 prompt tokens and 900 response tokens.
+- Training: 1,707 tokens, of which 310 had loss. The LoRA rank was 4.
+
+What the run showed:
+
+- **The training prompts were the prompts that Tinker sampled from.** The plan
+  reported `num_exact_examples` equal to the number of examples and
+  `num_prompt_mismatches` equal to 0. This was true for 2 of 2 examples in one
+  test and for 4 of 4 examples in the training run.
+- **The stop token.** The 6 recorded responses of the native transport ended
+  with the stop token. The renderer reported `stop_sequence` for each of them.
+- **Tool calls on the native transport.** The model wrote the tool call in the
+  XML format of Qwen3.5. The renderer parsed it, and CAMEL ran the tool.
+- **`top_k` and `timeout`.** The SDK accepted `top_k=50` and a time limit of
+  300 seconds.
+- **Training.** `train` made a LoRA training client, ran one step, and saved a
+  sampler checkpoint with a lifetime of 3600 seconds.
+- **The checkpoint.** `create_tinker_model` loaded the checkpoint path on the
+  native transport and on the `"openai"` transport. The two transports sampled
+  from it.
+- **Tool calls on the `"openai"` transport.** See
+  [Tinker OpenAI-compatible endpoint](#tinker-openai-compatible-endpoint-beta).
+- **A response that stops at `max_tokens`.** One response stopped in the
+  reasoning. The renderer did not parse it, and the full text was in
+  `content`. `finish_reason` was `"length"`.
+
+What the live tests do not operate:
+
+- Models other than `Qwen/Qwen3.5-4B`.
+- The asynchronous client.
+- The validation pass of `train` (`forward`), and a run with more than one
+  step.
+- `build_conversations` and `train` on records from the `"openai"` transport.
+  The offline tests operate these functions with a fake client.
+- A request with `n > 1`.
+- A base model name as `model` on the OpenAI-compatible endpoint.
+- The stored credentials of the SDK.
 
 ## Other references
 
