@@ -231,6 +231,7 @@ def test_nothing_to_train_is_an_error() -> None:
         {"loss_reduction": "sum"},
         {"checkpoint_ttl_seconds": 600},  # Tinker's minimum is one hour
         {"checkpoint_name": " "},
+        {"resume_from": "round-1"},  # not a tinker:// path
     ],
 )
 def test_invalid_config(overrides: dict) -> None:
@@ -315,3 +316,153 @@ def test_examples_from_hand_written_conversations_have_nothing_to_compare_with()
     assert result.plan.num_train_examples == 2
     assert (result.plan.num_exact_examples, result.plan.num_prompt_mismatches) == (0, 0)
     assert "0 of 2 examples are exact, 0 have a different prompt" in result.plan.summary()
+
+
+def test_by_default_a_run_saves_no_training_state() -> None:
+    result, service = run([conversation(0)], config(checkpoint_name="round-1"))
+    (client,) = service.training_clients
+    assert client.saved_states == []
+    assert result.state_path is None
+    assert result.plan.resume_from is None
+    assert "Continues from" not in result.plan.summary()
+
+
+def test_a_run_can_save_its_training_state() -> None:
+    cfg = config(checkpoint_name="round-1", checkpoint_ttl_seconds=7200, save_state=True)
+    result, service = run([conversation(0)], cfg)
+    (client,) = service.training_clients
+    assert client.saved == [("round-1", 7200)]
+    assert client.saved_states == [("round-1", 7200)]
+    assert result.sampler_path == "tinker://fake-run/sampler_weights/round-1"
+    assert result.state_path == "tinker://fake-run/weights/round-1"
+
+
+@pytest.mark.parametrize("kind", ["sampler_path", "state_path"])
+def test_a_run_continues_from_the_checkpoint_of_an_earlier_run(
+    kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = FakeServiceClient()
+    renderer = fake_renderer(RENDERER)
+    first = train(
+        [conversation(0), conversation(1)],
+        config(checkpoint_name="round-1", save_state=True),
+        service_client=service,
+        renderer=renderer,
+    )
+    checkpoint = getattr(first, kind)
+
+    caplog.set_level(logging.INFO, logger="camel_tinker.trainer")
+    second = train(
+        [conversation(2), conversation(3)],
+        config(checkpoint_name="round-2", resume_from=checkpoint),
+        service_client=service,
+        renderer=renderer,
+    )
+
+    new, continued = service.training_clients
+    assert new.loaded_from is None
+    # The second run made no new adapter: it trained the adapter of the checkpoint.
+    assert continued.loaded_from == checkpoint
+    assert len(continued.forward_backward_calls) == second.plan.total_steps > 0
+    assert len(new.forward_backward_calls) == first.plan.total_steps
+    assert second.sampler_path == "tinker://fake-run/sampler_weights/round-2"
+    assert second.plan.resume_from == checkpoint
+    assert second.plan.summary().endswith(f"Continues from {checkpoint}.")
+    assert f"continuing from {checkpoint} (base model fake/qwen3, LoRA rank 4)" in caplog.text
+
+
+def test_a_continued_run_keeps_the_rank_of_the_checkpoint(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service = FakeServiceClient()
+    renderer = fake_renderer(RENDERER)
+    first = train([conversation(0)], config(lora_rank=4), service_client=service, renderer=renderer)
+
+    with caplog.at_level(logging.WARNING, logger="camel_tinker.trainer"):
+        train(
+            [conversation(1)],
+            config(lora_rank=32, resume_from=first.sampler_path),
+            service_client=service,
+            renderer=renderer,
+        )
+
+    assert service.training_clients[1].rank == 4
+    assert "keeps the LoRA rank of the checkpoint (4); lora_rank=32 is not used" in caplog.text
+
+
+def test_a_checkpoint_of_another_base_model_is_refused_before_training() -> None:
+    service = FakeServiceClient()
+    renderer = fake_renderer(RENDERER)
+    first = train([conversation(0)], config(), service_client=service, renderer=renderer)
+
+    with pytest.raises(ValueError, match=r"is a checkpoint of fake/qwen3, but config.base_model"):
+        train(
+            [conversation(1)],
+            config(base_model="fake/other", resume_from=first.sampler_path),
+            service_client=service,
+            renderer=renderer,
+        )
+
+    refused = service.training_clients[1]
+    assert refused.forward_backward_calls == []
+    assert refused.saved == []
+
+
+def test_a_dry_run_with_a_checkpoint_does_not_call_tinker() -> None:
+    cfg = config(resume_from="tinker://some-run/sampler_weights/round-1")
+    result, service = run([conversation(0)], cfg, dry_run=True)
+    assert service.training_clients == []
+    assert result.plan.resume_from == "tinker://some-run/sampler_weights/round-1"
+    assert result.plan.summary().endswith(
+        "Continues from tinker://some-run/sampler_weights/round-1."
+    )
+
+
+def test_a_checkpoint_that_tinker_does_not_have_stops_the_run_before_training() -> None:
+    with pytest.raises(RuntimeError, match="no checkpoint at tinker://gone/weights/x"):
+        run([conversation(0)], config(resume_from="tinker://gone/weights/x"))
+
+
+def test_an_error_while_the_state_is_saved_names_the_saved_sampler_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(self: FakeTrainingClient, name: str, **kwargs: Any) -> None:
+        raise RuntimeError("Tinker refused the state")
+
+    monkeypatch.setattr(FakeTrainingClient, "save_state", refuse)
+    service = FakeServiceClient()
+    with pytest.raises(RuntimeError, match="Tinker refused the state") as raised:
+        train(
+            [conversation(0)],
+            config(checkpoint_name="round-1", save_state=True),
+            service_client=service,
+            renderer=fake_renderer(RENDERER),
+        )
+
+    # The run is paid for and its sampler checkpoint exists: the error says where.
+    assert service.training_clients[0].saved == [("round-1", None)]
+    (note,) = raised.value.__notes__
+    assert "tinker://fake-run/sampler_weights/round-1" in note
+
+
+def test_a_checkpoint_without_a_base_model_name_trains_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = FakeServiceClient()
+    renderer = fake_renderer(RENDERER)
+    first = train([conversation(0)], config(), service_client=service, renderer=renderer)
+    info = service.training_clients[0].get_info()
+    info.model_data.model_name = None
+    monkeypatch.setattr(FakeTrainingClient, "get_info", lambda self: info)
+
+    with caplog.at_level(logging.WARNING, logger="camel_tinker.trainer"):
+        second = train(
+            [conversation(1)],
+            config(resume_from=first.sampler_path),
+            service_client=service,
+            renderer=renderer,
+        )
+
+    assert "Tinker did not give the base model" in caplog.text
+    assert second.sampler_path is not None
+    assert len(service.training_clients[1].forward_backward_calls) == second.plan.total_steps

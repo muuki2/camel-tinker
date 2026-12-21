@@ -7,13 +7,16 @@ Run with::
 They are skipped unless ``--run-live`` is passed and ``TINKER_API_KEY`` is set.
 ``TINKER_BASE_MODEL`` must name a chat model whose renderer supports tools.
 One tiny LoRA checkpoint is trained (rank 4, two epochs with a validation pass,
-at most 20k training tokens) and expires after an hour.
+at most 20k training tokens). Two runs of one epoch then continue from it. The
+checkpoints expire after an hour.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -25,6 +28,7 @@ from camel.toolkits import FunctionTool
 from openai import OpenAI
 
 from camel_tinker import (
+    Conversation,
     TrainConfig,
     TrainingPlan,
     TrainResult,
@@ -167,7 +171,9 @@ def test_openai_transport_accepts_a_base_model_name(base_model: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def tiny_checkpoint(base_model: str, tmp_path_factory: pytest.TempPathFactory) -> TrainResult:
+def recorded_conversations(
+    base_model: str, tmp_path_factory: pytest.TempPathFactory
+) -> list[Conversation]:
     recorder = TrajectoryRecorder(tmp_path_factory.mktemp("live") / "t.jsonl")
     model = create_tinker_model(
         base_model, recorder=recorder, model_config_dict={"max_tokens": MAX_TOKENS}
@@ -176,24 +182,34 @@ def tiny_checkpoint(base_model: str, tmp_path_factory: pytest.TempPathFactory) -
         recorder.new_run()
         with recorder.tag(agent_id="calculator"):
             agent(model).step(question)
-    conversations = build_conversations(recorder.path, include_truncated=True)
-    config = TrainConfig(
+    return build_conversations(recorder.path, include_truncated=True)
+
+
+def training_config(base_model: str) -> TrainConfig:
+    return TrainConfig(
         base_model=base_model,
         max_train_tokens=20_000,
         lora_rank=4,
-        learning_rate=1e-5,
+        learning_rate=1e-4,
         # Two conversations: one for training and one for validation. Two epochs
         # of two steps, so the learning rate changes and each epoch validates.
         epochs=2,
         batch_size=1,
         validation_split=0.5,
         checkpoint_ttl_seconds=3600,
+        save_state=True,
     )
-    plan = train(conversations, config, dry_run=True).plan
+
+
+@pytest.fixture(scope="module")
+def tiny_checkpoint(base_model: str, recorded_conversations: list[Conversation]) -> TrainResult:
+    config = training_config(base_model)
+    plan = train(recorded_conversations, config, dry_run=True).plan
     print("live training plan:", plan.summary())
     assert_every_example_is_exact(plan)
-    result = train(conversations, config)
+    result = train(recorded_conversations, config)
     print("live checkpoint:", result.sampler_path, "tokens:", result.tokens_used)
+    print("live training state:", result.state_path)
     return result
 
 
@@ -216,6 +232,52 @@ def test_training_ran_each_step_and_the_validation_pass(tiny_checkpoint: TrainRe
     assert len(validation) == plan.epochs
     assert all(math.isfinite(epoch["validation_nll"]) for epoch in validation)
     assert tiny_checkpoint.tokens_used == plan.planned_tokens
+
+
+@pytest.mark.parametrize("kind", ["sampler_path", "state_path"])
+def test_training_continues_from_a_checkpoint(
+    kind: str,
+    tiny_checkpoint: TrainResult,
+    recorded_conversations: list[Conversation],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The SDK documents the state path. Tinker also accepts the sampler path."""
+    checkpoint = getattr(tiny_checkpoint, kind)
+    assert checkpoint is not None and checkpoint.startswith("tinker://")
+    config = dataclasses.replace(
+        training_config(tiny_checkpoint.base_model),
+        epochs=1,
+        lora_rank=32,  # not used: the run keeps the rank of the checkpoint
+        resume_from=checkpoint,
+        save_state=False,
+    )
+    with caplog.at_level(logging.INFO, logger="camel_tinker.trainer"):
+        continued = train(recorded_conversations, config)
+    print(f"continued from the {kind}:", continued.sampler_path, continued.metrics)
+
+    assert continued.sampler_path is not None
+    assert continued.sampler_path != tiny_checkpoint.sampler_path
+    assert continued.plan.resume_from == checkpoint
+    assert continued.tokens_used == continued.plan.planned_tokens
+    # The checkpoint has rank 4. A new adapter would have rank 32.
+    assert "LoRA rank 4" in caplog.text
+
+    # The first step of the two runs trains the same example. A new adapter gives
+    # the loss of the base model there, which the first run measured. Trained
+    # weights give a different loss.
+    base_step, first_step = tiny_checkpoint.metrics[0], continued.metrics[0]
+    assert first_step["num_tokens"] == base_step["num_tokens"]
+    print("loss of the base model and of the checkpoint:", base_step["train_nll"], first_step)
+    assert abs(first_step["train_nll"] - base_step["train_nll"]) > 0.01 * base_step["train_nll"]
+
+    model = create_tinker_model(
+        continued.sampler_path,
+        base_model=continued.base_model,
+        renderer_name=continued.renderer_name,
+        model_config_dict={"max_tokens": 64},
+    )
+    completion: Any = model.run([{"role": "user", "content": "Say hello."}])
+    assert completion.usage.completion_tokens > 0
 
 
 def test_trained_checkpoint_reloads_on_the_native_transport(tiny_checkpoint: TrainResult) -> None:

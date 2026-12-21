@@ -139,16 +139,39 @@ class _SaveOutput:
     path: str
 
 
+@dataclass
+class _ModelData:
+    model_name: str | None
+
+
+@dataclass
+class _Info:
+    """The part of ``tinker.types.GetInfoResponse`` that the trainer reads."""
+
+    model_data: _ModelData
+    lora_rank: int | None
+
+
 class FakeTrainingClient:
     """Records every training call and returns plausible outputs."""
 
-    def __init__(self, base_model: str, rank: int) -> None:
+    def __init__(
+        self,
+        base_model: str,
+        rank: int,
+        *,
+        loaded_from: str | None = None,
+        states: dict[str, FakeTrainingClient] | None = None,
+    ) -> None:
         self.base_model = base_model
         self.rank = rank
+        self.loaded_from = loaded_from
         self.forward_backward_calls: list[list[tinker.Datum]] = []
         self.forward_calls: list[list[tinker.Datum]] = []
         self.optim_calls: list[tinker.AdamParams] = []
         self.saved: list[tuple[str, int | None]] = []
+        self.saved_states: list[tuple[str, int | None]] = []
+        self._states = states if states is not None else {}
 
     @staticmethod
     def _outputs(data: list[tinker.Datum]) -> _FwdBwdOutput:
@@ -182,13 +205,27 @@ class FakeTrainingClient:
         self, name: str, ttl_seconds: int | None = None, **_: Any
     ) -> FakeFuture[_SaveOutput]:
         self.saved.append((name, ttl_seconds))
-        return FakeFuture(_SaveOutput(path=f"tinker://fake-run/sampler_weights/{name}"))
+        path = f"tinker://fake-run/sampler_weights/{name}"
+        self._states[path] = self  # Tinker also makes a training client from this path.
+        return FakeFuture(_SaveOutput(path=path))
+
+    def save_state(
+        self, name: str, ttl_seconds: int | None = None, **_: Any
+    ) -> FakeFuture[_SaveOutput]:
+        self.saved_states.append((name, ttl_seconds))
+        path = f"tinker://fake-run/weights/{name}"
+        self._states[path] = self
+        return FakeFuture(_SaveOutput(path=path))
+
+    def get_info(self) -> _Info:
+        return _Info(model_data=_ModelData(model_name=self.base_model), lora_rank=self.rank)
 
 
 class FakeServiceClient:
     def __init__(self, sampling_script: Sequence[str | list[int]] = ()) -> None:
         self.training_clients: list[FakeTrainingClient] = []
         self.sampling_requests: list[dict[str, str | None]] = []
+        self.states: dict[str, FakeTrainingClient] = {}
         self._sampling_script = list(sampling_script)
 
     def create_sampling_client(
@@ -200,7 +237,20 @@ class FakeServiceClient:
     def create_lora_training_client(
         self, base_model: str, rank: int = 32, **_: Any
     ) -> FakeFuture[FakeTrainingClient]:
-        client = FakeTrainingClient(base_model, rank)
+        client = FakeTrainingClient(base_model, rank, states=self.states)
+        self.training_clients.append(client)
+        return FakeFuture(client)
+
+    def create_training_client_from_state(
+        self, path: str, **_: Any
+    ) -> FakeFuture[FakeTrainingClient]:
+        """A client with the base model and the rank of the client that saved ``path``."""
+        if path not in self.states:
+            raise RuntimeError(f"no checkpoint at {path}")
+        source = self.states[path]
+        client = FakeTrainingClient(
+            source.base_model, source.rank, loaded_from=path, states=self.states
+        )
         self.training_clients.append(client)
         return FakeFuture(client)
 

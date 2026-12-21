@@ -45,12 +45,13 @@ class TrainConfig:
     """Settings for :func:`train`.
 
     Attributes:
-        base_model: Tinker base model to fine-tune, for example ``"Qwen/Qwen3-8B"``.
+        base_model: Tinker base model to fine-tune, for example ``"Qwen/Qwen3.5-4B"``.
             Must be the base model the conversations were sampled from.
         max_train_tokens: Hard cap on tokens sent to Tinker's training API in the
             whole run: every epoch's forward-backward passes plus validation
             forward passes. Training refuses to start if the plan exceeds it.
-        lora_rank: LoRA rank.
+        lora_rank: LoRA rank of a new adapter. Not used with ``resume_from``: the
+            run keeps the rank of the checkpoint.
         learning_rate: Peak Adam learning rate.
         epochs: Passes over the training conversations.
         batch_size: Examples per optimizer step. Each trainable assistant turn
@@ -70,11 +71,25 @@ class TrainConfig:
         loss_reduction: ``"mean"`` normalizes each example's weights to sum to 1
             (tinker-cookbook's default for supervised learning); ``"none"`` sums
             the loss over tokens.
-        seed: Seed for the split, shuffling and LoRA initialization.
-        checkpoint_name: Name of the saved sampler checkpoint; defaults to a
-            timestamped name.
-        checkpoint_ttl_seconds: Expiry of the saved checkpoint in seconds, at
-            least 3600 (Tinker's minimum). ``None`` keeps the checkpoint.
+        seed: Seed for the split, shuffling and LoRA initialization. With
+            ``resume_from`` there is no initialization: the run starts from the
+            weights of the checkpoint.
+        checkpoint_name: Name of the saved sampler checkpoint, and of the saved
+            training state; defaults to a timestamped name.
+        checkpoint_ttl_seconds: Expiry of the saved checkpoint and of the saved
+            training state in seconds, at least 3600 (Tinker's minimum). ``None``
+            keeps them.
+        resume_from: Checkpoint to continue from: the ``sampler_path`` or the
+            ``state_path`` of an earlier :class:`TrainResult`. The run then
+            trains the adapter of that checkpoint further instead of a new one.
+            The checkpoint must come from ``base_model``. The optimizer starts
+            new: its state is not restored. ``None`` trains a new adapter on the
+            base model.
+        save_state: Also save the training state when the run ends
+            (``TrainResult.state_path``). The Tinker SDK documents the state
+            path as the path to continue from. Tinker also accepted a sampler
+            path when we tested it (2026-12-21), so this is off by default: a
+            state is one more stored checkpoint on Tinker.
     """
 
     base_model: str
@@ -91,6 +106,8 @@ class TrainConfig:
     seed: int = 0
     checkpoint_name: str | None = None
     checkpoint_ttl_seconds: int | None = None
+    resume_from: str | None = None
+    save_state: bool = False
 
     def __post_init__(self) -> None:
         positive = {
@@ -121,6 +138,8 @@ class TrainConfig:
             )
         if self.checkpoint_name is not None and not self.checkpoint_name.strip():
             raise ValueError("checkpoint_name must not be empty")
+        if self.resume_from is not None and not self.resume_from.startswith("tinker://"):
+            raise ValueError(f"resume_from must be a tinker:// path, got {self.resume_from!r}")
 
 
 @dataclass(frozen=True)
@@ -137,6 +156,9 @@ class TrainingPlan:
     see. That is expected if a dataset transform edited an earlier message. An
     example in neither count has nothing to compare with: its record has no
     fingerprint (the OpenAI transport), or its turn was re-rendered from text.
+
+    ``resume_from`` is the checkpoint that the run continues from, or ``None``
+    for a new adapter on the base model.
     """
 
     base_model: str
@@ -156,6 +178,7 @@ class TrainingPlan:
     max_train_tokens: int
     num_exact_examples: int = 0
     num_prompt_mismatches: int = 0
+    resume_from: str | None = None
 
     @property
     def total_steps(self) -> int:
@@ -189,6 +212,7 @@ class TrainingPlan:
             f"{self.num_exact_examples} of "
             f"{self.num_train_examples + self.num_validation_examples} examples are exact, "
             f"{self.num_prompt_mismatches} have a different prompt."
+            + (f" Continues from {self.resume_from}." if self.resume_from else "")
         )
 
 
@@ -201,6 +225,9 @@ class TrainResult:
         dry_run: ``True`` if nothing was sent to Tinker.
         sampler_path: ``tinker://`` path of the saved sampler checkpoint; load it
             with :func:`camel_tinker.create_tinker_model`. ``None`` for a dry run.
+        state_path: ``tinker://`` path of the saved training state. ``None``
+            unless the run had ``save_state``. To train this adapter further,
+            give ``sampler_path`` or ``state_path`` to ``TrainConfig.resume_from``.
         base_model: The base model that was fine-tuned.
         renderer_name: The renderer used; pass it to ``create_tinker_model``.
         tokens_used: Tokens sent to Tinker's training API.
@@ -216,11 +243,16 @@ class TrainResult:
     tokens_used: int = 0
     metrics: list[dict[str, float]] = field(default_factory=list)
     validation: list[dict[str, float]] = field(default_factory=list)
+    state_path: str | None = None
 
 
 class _ServiceClientLike(Protocol):
     def create_lora_training_client(self, base_model: str, rank: int = ..., **kwargs: Any) -> Any:
         """Return a future of a training client."""
+        ...
+
+    def create_training_client_from_state(self, path: str, **kwargs: Any) -> Any:
+        """Return a future of a training client that has the weights at ``path``."""
         ...
 
 
@@ -341,6 +373,7 @@ def _prepare(
         max_train_tokens=config.max_train_tokens,
         num_exact_examples=train.exact + val.exact,
         num_prompt_mismatches=mismatches,
+        resume_from=config.resume_from,
     )
     return plan, train_datums, val_datums
 
@@ -364,6 +397,10 @@ def train(
     covers only that turn's tokens (see
     :func:`camel_tinker.rendering.conversation_to_examples`).
 
+    A run trains a new adapter on the base model. To train an adapter further,
+    give the ``sampler_path`` of its result to the next run
+    (``config.resume_from``).
+
     Args:
         conversations: Output of :func:`camel_tinker.build_conversations`.
         config: Training settings, including the token cap.
@@ -379,13 +416,19 @@ def train(
 
     Returns:
         The plan, metrics and, unless ``dry_run``, the sampler checkpoint path.
+        With ``config.save_state``, also the path of the training state.
 
     Raises:
         TokenBudgetExceeded: If the run would exceed ``config.max_train_tokens``.
             Raised before any training call.
-        ValueError: If there is nothing to train on.
+        ValueError: If there is nothing to train on, or if Tinker reports
+            another base model for the checkpoint of ``config.resume_from``.
+            Raised before any training call.
         Exception: An error of a Tinker call during training is raised as it is.
             No checkpoint is saved then, and the tokens already sent are spent.
+            If the error occurs when the training state is saved
+            (``config.save_state``), the sampler checkpoint is saved already. The
+            error then has a note with its path.
     """
     conversation_list = list(conversations)
     plan, train_datums, val_datums = _prepare(conversation_list, config, renderer)
@@ -408,9 +451,7 @@ def train(
         )
 
     service = service_client if service_client is not None else tinker.ServiceClient()
-    training_client = service.create_lora_training_client(
-        base_model=config.base_model, rank=config.lora_rank, seed=config.seed
-    ).result()
+    training_client = _training_client(service, config)
 
     def spend(tokens: int) -> None:
         if result.tokens_used + tokens > config.max_train_tokens:
@@ -437,7 +478,61 @@ def train(
     ).result()
     result.sampler_path = str(saved.path)
     logger.info("saved sampler checkpoint %s", result.sampler_path)
+    if config.save_state:
+        try:
+            state = training_client.save_state(
+                name, ttl_seconds=config.checkpoint_ttl_seconds
+            ).result()
+        except Exception as error:
+            # The run is paid for and its sampler checkpoint exists: say where.
+            error.add_note(
+                f"The sampler checkpoint of this run is saved: {result.sampler_path}. "
+                "The training state is not saved."
+            )
+            raise
+        result.state_path = str(state.path)
+        logger.info("saved training state %s", result.state_path)
     return result
+
+
+def _training_client(
+    service: _ServiceClientLike | tinker.ServiceClient, config: TrainConfig
+) -> Any:
+    """A new adapter on the base model, or the adapter of ``config.resume_from``."""
+    if config.resume_from is None:
+        return service.create_lora_training_client(
+            base_model=config.base_model, rank=config.lora_rank, seed=config.seed
+        ).result()
+
+    client = service.create_training_client_from_state(config.resume_from).result()
+    info = client.get_info()
+    trained_from = info.model_data.model_name
+    if not trained_from:
+        logger.warning(
+            "Tinker did not give the base model of %s; make sure that it is %s",
+            config.resume_from,
+            config.base_model,
+        )
+    elif trained_from != config.base_model:
+        # The renderer comes from config.base_model: with another base model, the
+        # tokens of the examples would not be the tokens of that model.
+        raise ValueError(
+            f"{config.resume_from} is a checkpoint of {trained_from}, but config.base_model "
+            f"is {config.base_model}"
+        )
+    logger.info(
+        "continuing from %s (base model %s, LoRA rank %s)",
+        config.resume_from,
+        trained_from,
+        info.lora_rank,
+    )
+    if info.lora_rank is not None and info.lora_rank != config.lora_rank:
+        logger.warning(
+            "the run keeps the LoRA rank of the checkpoint (%s); lora_rank=%s is not used",
+            info.lora_rank,
+            config.lora_rank,
+        )
+    return client
 
 
 def _run(
