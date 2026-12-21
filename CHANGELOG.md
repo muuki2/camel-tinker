@@ -6,7 +6,9 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
-This is the first version, 0.1.0.
+## [0.1.0] - 2026-12-21
+
+This is the first version.
 
 ### Added
 
@@ -93,3 +95,6 @@ This is the first version, 0.1.0.
   before a tool call that follows reasoning. Training renders the data from the
   `"openai"` transport again, so this newline affects that data. The native
   transport is not affected.
+
+[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/muuki2/camel-tinker/releases/tag/v0.1.0

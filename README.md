@@ -60,6 +60,12 @@ This document uses these terms:
    pip install "camel-tinker @ git+https://github.com/muuki2/camel-tinker"
    ```
 
+   This command installs the newest code. To install a release, add its tag:
+
+   ```bash
+   pip install "camel-tinker @ git+https://github.com/muuki2/camel-tinker@v0.1.0"
+   ```
+
    To install from a local copy, use `pip install -e .` in the repository.
 
    tinker-cookbook needs PyTorch, which is a large download. If you do not
