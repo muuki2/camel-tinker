@@ -379,6 +379,38 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
   no checkpoint. Tinker charges for the tokens that the run sent before the
   error.
 
+### Continue from a checkpoint
+
+Usually, `train` makes a new LoRA adapter on the base model. To train an
+adapter further, give the checkpoint of an earlier run to the next run:
+
+```python
+from dataclasses import replace
+
+first = train(conversations, config)
+# Run the agents on first.sampler_path, record them, and make new conversations.
+second = train(new_conversations, replace(config, resume_from=first.sampler_path))
+second.sampler_path  # A new checkpoint. The first checkpoint does not change.
+```
+
+A run with `resume_from` operates as follows:
+
+- It trains the adapter of the checkpoint. It does not make a new adapter.
+  Thus, it does not use `lora_rank`. The adapter keeps its rank.
+- The checkpoint must come from `config.base_model`. `train` gets the base
+  model of the checkpoint from Tinker. If it is a different base model, `train`
+  raises `ValueError` before it trains.
+- The optimizer starts new. `train` does not restore the optimizer state of the
+  earlier run.
+- `plan.summary()` shows the checkpoint.
+- `resume_from` accepts the `sampler_path` or the `state_path` of an earlier
+  result:
+  - The Tinker SDK documents the state path for this function. To get a state
+    path, set `save_state=True`. `train` then saves the training state also,
+    and gives it as `result.state_path`.
+  - In the live tests, Tinker accepted the sampler path too. Thus,
+    `save_state` is off by default.
+
 ## Limitations
 
 - **Training data from the `"openai"` transport can be different from
@@ -388,23 +420,28 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
     Hugging Face template. We found this in versions 0.8.2 and 0.8.4. This
     newline comes before a tool call that follows reasoning. The trained model
     then learns a format that the model did not write.
-  - The endpoint and the tinker-cookbook renderer declare a tool differently.
-    In the live test, the endpoint counted 9 more prompt tokens than the
-    renderer for the same request with one tool. Thus, the training prompt is
-    not the prompt that the endpoint used.
+  - For `Qwen/Qwen3.5-4B`, the endpoint and the tinker-cookbook renderer
+    declare a tool differently. In the live test, the endpoint counted 9 more
+    prompt tokens than the renderer for the same request with one tool. Thus,
+    the training prompt is not the prompt that the endpoint used. For
+    `Qwen/Qwen4-35B-A3B`, the two counts were equal.
 
   For more data, see `docs/api-notes.md`. If you train on the records, use the
   native transport.
-- **The two transports do not give the model the same prompt for a request
-  with tools.** The cause is the tool declaration, see above. A checkpoint
-  that you trained on native records thus gets a different tool declaration
-  through the `"openai"` transport. In the live test, such a checkpoint called
-  the tool correctly through the two transports. If you can, record and use a
-  checkpoint with the same transport.
-- **The live tests ran with one model.** On 2026-12-21, the live tests passed
-  with `Qwen/Qwen3.5-4B` on the two transports. These tests include tool calls
-  through the `"openai"` transport. No other model was tested on the live
-  service. For the results, see "Live test results" in `docs/api-notes.md`.
+- **For some models, the two transports do not give the model the same prompt
+  for a request with tools.** The cause is the tool declaration, see above. We
+  found this for `Qwen/Qwen3.5-4B`. A checkpoint that you trained on native
+  records thus gets a different tool declaration through the `"openai"`
+  transport. In the live test, such a checkpoint called the tool correctly
+  through the two transports. If you can, record and use a checkpoint with the
+  same transport.
+- **The live tests ran with two models.** On 2026-12-21, the live tests passed
+  with `Qwen/Qwen3.5-4B` and with `Qwen/Qwen4-35B-A3B`, on the two transports.
+  No other model was tested on the live service. For the results, see "Live
+  test results" in `docs/api-notes.md`.
+- **Tinker does not sample from each model that it trains.** On 2026-12-21,
+  `Qwen/Qwen3-8B` was trainable but not sampleable. Thus, an agent cannot use
+  this model, and no model with the `qwen3` renderer is available for agents.
 - **The native transport supports only the parts of the OpenAI API that agents
   use.**
   - It supports `n`, `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`,
@@ -426,9 +463,9 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
   the native transport raises `ConversionError`. `train` does not use a
   conversation that contains such content, and it logs a warning.
 - **The offline tests prove the exact match with inference only for camel-ai
-  0.2.90 and for the Qwen3 and Qwen3.5 renderers.** For other versions and
-  other renderers, read `plan.num_exact_examples` and
-  `plan.num_prompt_mismatches` before you train.
+  0.2.90 and for the Qwen3, Qwen3.5, and Qwen3.8 renderers.** The live tests
+  prove it for the Qwen4 renderer. For other versions and other renderers, read
+  `plan.num_exact_examples` and `plan.num_prompt_mismatches` before you train.
 - **Tools need a chat model with a renderer that supports tools.** Base models
   and Llama 3 cannot use tools. They use the `role_colon` and `llama3`
   renderers.
@@ -439,9 +476,10 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
   the context. With the native transport, the count uses the model tokenizer
   and a fixed number of tokens for each message. With the `"openai"` transport,
   CAMEL uses its tiktoken counter.
-- **Training is synchronous, and each run starts from the base model.** `train`
-  blocks until it is complete. It always makes a new LoRA adapter. You cannot
-  continue a run that stopped, and you cannot continue from a checkpoint.
+- **Training is synchronous.** `train` blocks until it is complete. It saves a
+  checkpoint only at the end. Thus, you cannot continue a run that stopped
+  before the end. To train a saved checkpoint further, see
+  [Continue from a checkpoint](#continue-from-a-checkpoint).
 - **The `"openai"` transport gives no parse data.** The checks for malformed
   responses apply only to the native transport.
 
@@ -476,13 +514,14 @@ TINKER_BASE_MODEL=Qwen/Qwen3.5-4B pytest tests/test_live.py --run-live -s
 ```
 
 One run samples a small number of short responses. It trains one LoRA adapter
-of rank 4 for two epochs, with a maximum of 20,000 training tokens. The
-checkpoint expires after one hour.
+of rank 4 for two epochs. Then two runs of one epoch continue from this
+adapter. Each run has a maximum of 20,000 training tokens. The checkpoints
+expire after one hour.
 
-On 2026-12-21, the eight live tests passed with `Qwen/Qwen3.5-4B`. That run
-made 14 sampling requests, with approximately 3,900 prompt tokens and 1,100
-response tokens. It used 3,412 training tokens. It took less than three
-minutes.
+On 2026-12-21, the ten live tests passed with `Qwen/Qwen3.5-4B` and with
+`Qwen/Qwen4-35B-A3B`. The run with `Qwen/Qwen3.5-4B` made 16 sampling requests,
+with approximately 3,950 prompt tokens and 1,060 response tokens. It used 6,676
+training tokens. It took five minutes.
 
 The test configuration removes the value of `TINKER_API_KEY` from the test
 reports. With `-s`, pytest does not capture the output of a test. Thus, do not
@@ -491,9 +530,11 @@ print the key in a test.
 ## Report a problem
 
 Report a problem at <https://github.com/muuki2/camel-tinker/issues>. Do not
-put an API key or private trajectory data in a report. For changes to the
-code, see [CONTRIBUTING.md](CONTRIBUTING.md). For a security problem, see
-[SECURITY.md](SECURITY.md).
+put an API key or private trajectory data in a report. An error message from
+Tinker can contain the name of your organization, and this name can be your
+email address. Remove it before you put the message in a report. For changes
+to the code, see [CONTRIBUTING.md](CONTRIBUTING.md). For a security problem,
+see [SECURITY.md](SECURITY.md).
 
 ## License
 

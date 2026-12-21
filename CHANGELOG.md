@@ -6,10 +6,29 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `TrainConfig.resume_from`. A run can train the adapter of an earlier
+  checkpoint further. It accepts the sampler path or the state path of an
+  earlier result. `train` refuses a checkpoint of a different base model before
+  it trains.
+- `TrainConfig.save_state` and `TrainResult.state_path`. A run can save its
+  training state also. The Tinker SDK documents the state path as the path to
+  continue from.
+- `TrainingPlan.resume_from`. `plan.summary()` shows the checkpoint that a run
+  continues from.
+- A live test for a run that continues from a checkpoint. On 2026-12-21, the
+  ten live tests passed with `Qwen/Qwen3.5-4B` and with `Qwen/Qwen4-35B-A3B`.
+- The offline tests for the exact match with inference also examine the
+  renderer of Qwen3.8.
+
 ### Changed
 
 - The docs give the camel-ai reports for the history order problem and for the
   `mcp` import problem, and the state of the corrections on 2026-12-21.
+- The docs give the results of the live tests for two models, and they say that
+  Tinker does not sample from `Qwen/Qwen3-8B`.
+- The examples in the docstrings name `Qwen/Qwen3.5-4B`.
 
 ## [0.1.0] - 2026-12-21
 

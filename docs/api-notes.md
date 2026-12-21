@@ -188,9 +188,37 @@ Files:
     token.
   - `optim_step(optim_params=None, *, adam_params=None)` takes
     `AdamParams(learning_rate, beta1, beta2, eps, weight_decay, grad_clip_norm)`.
-- **`save_state`.** **Assumption: correct.**
-  `save_state(name, ttl_seconds=None, ...)` saves a training state that you can
-  continue later.
+- **`save_state`.** **Assumption: correct.** **Verified on the live service.**
+  - `save_state(name, ttl_seconds=None, overwrite=False, user_metadata=None)`
+    saves a training state that you can continue later.
+  - The result has `.path`, in the format `tinker://<run>/weights/<name>`.
+  - The state and the sampler checkpoint of one run can have the same name.
+  - `train` calls it only if `TrainConfig.save_state` is true.
+- **`create_training_client_from_state`.** **Verified on the live service.**
+  - Signature: `create_training_client_from_state(path, base_model=None,
+    user_metadata=None, optimizer=None)`. It returns a future of a training
+    client that has the weights at `path`.
+  - It does not restore the optimizer state.
+    `create_training_client_from_state_with_optimizer` restores it.
+    camel-tinker does not use that function.
+  - The SDK documentation gives a state path (`.../weights/<name>`) as `path`.
+    On the live service, Tinker also accepted a sampler checkpoint path
+    (`.../sampler_weights/<name>`). The first loss of the two continued runs
+    was the same number. Tinker can change this, because the documentation
+    does not promise it.
+  - `TrainingClient.get_info()` gives the base model of the checkpoint
+    (`model_data.model_name`) and its LoRA rank (`lora_rank`). The two fields
+    are optional in the SDK. On the live service, they had values.
+  - `train` uses this function for `TrainConfig.resume_from`.
+- **The list of models.** We examined it on 2026-12-21.
+  - `RestClient().get_server_capabilities().result().supported_models` gives
+    each model with `sampleable`, `trainable`, and `max_context_length`.
+  - `Qwen/Qwen3-8B` was trainable but not sampleable. No other Qwen3 model was
+    in the list. Thus, no model with the `qwen3` renderer can be sampled.
+  - A request to sample from such a model fails with HTTP status 400 and the
+    message `Sampling is not supported for <model>`.
+  - An error message from Tinker can contain the name of your organization.
+    This name can be your email address.
 - **`save_weights_for_sampler`.**
   - Signature: `save_weights_for_sampler(name, ttl_seconds=None,
     user_metadata=None)`.
@@ -308,6 +336,20 @@ Files:
     send this reasoning back, so this renderer changes nothing for a CAMEL
     agent. For a caller that does send it back, a test in
     `tests/test_render_match.py` examines that training keeps it.
+- **Qwen3.8 and Qwen4 renderers.** We examined them on 2026-12-21.
+  - `get_recommended_renderer_name("Qwen/Qwen3.8-27B")` gives
+    `qwen3_8_xhigh_reasoning`. It writes a turn in the format of `qwen3_5`.
+    `tests/test_render_match.py` examines it.
+  - `get_recommended_renderer_name("Qwen/Qwen4-35B-A3B")` gives
+    `qwen4_high_reasoning`.
+    - This renderer uses tml-renderers. It needs the tokenizer of its model.
+      Thus, the offline tests cannot examine it. The live tests examine it.
+    - It adds the line `Reasoning effort is set to high.` to the system
+      message.
+    - Its generation prompt ends with `<think>`, with no newline. The model
+      writes `</think>` with no newlines also.
+    - It writes each tool as the full object: `{"type": "function",
+      "function": {...}}`.
 - **Tokenizer.** `tokenizer_utils.get_tokenizer(model_name)` loads the Hugging
   Face tokenizer and keeps it in a cache. For Llama 3, it loads a copy that has
   no access restriction. For Inkling, it uses tml-renderers.
@@ -387,8 +429,8 @@ How camel-tinker prevents the effect:
 
 We found this difference on 2026-12-21, with `Qwen/Qwen3.5-4B` and one tool.
 
-The tinker-cookbook renderers write each tool into the system message as the
-function object only:
+The Qwen3 and Qwen3.5 renderers of tinker-cookbook write each tool into the
+system message as the function object only:
 
     {"name": "add", "description": "...", "parameters": {...}}
 
@@ -422,22 +464,34 @@ The effect:
   use it through the `openai` transport. In the live test, such a checkpoint
   called the tool correctly through that transport.
 
+`Qwen/Qwen4-35B-A3B` does not have this difference. Its renderer writes the
+full object. For the same two requests, the renderer and the endpoint counted
+the same number of prompt tokens: 233 and 285.
+
 ## Live test results (2026-12-21)
 
-We ran `tests/test_live.py` with `Qwen/Qwen3.5-4B`, on Python 3.12 with the
-versions in the [Versions](#versions) table. The eight tests passed in 148
-seconds.
+We ran `tests/test_live.py` with two models, on Python 3.12 with the versions
+in the [Versions](#versions) table. The ten tests passed with each model.
 
-The run made 14 sampling requests and one training run:
+| | `Qwen/Qwen3.5-4B` | `Qwen/Qwen4-35B-A3B` |
+| --- | --- | --- |
+| Renderer | `qwen3_5` | `qwen4_high_reasoning` |
+| Result | 10 passed in 295 seconds | 10 passed in 321 seconds |
+| Examples that are exact | All | All |
+| Sampling requests | 16 | 16 |
+| Prompt tokens, approximately | 3,950 | 3,000 |
+| Response tokens, approximately | 1,060 | 800 |
+| Training tokens of the first run | 3,338 | 2,362 |
+| Training tokens of each of the two continued runs | 1,669 | 1,181 |
+| Loss of the base model for the first example | 0.139 | 0.069 |
+| Loss for the same example at the start of a continued run | 0.011 | 0.0006 |
+| Prompt tokens for one request, endpoint and renderer | 331 and 322 | 233 and 233 |
 
-- Sampling: approximately 3,900 prompt tokens and 1,100 response tokens.
-- Training: 3,412 tokens. This is two epochs of 853 training tokens and 853
-  validation tokens. The LoRA rank was 4.
+Earlier runs on the same day had four tests and then eight tests. They passed
+too. A run with `Qwen/Qwen3-8B` could not start, because Tinker does not sample
+from that model.
 
-An earlier run on the same day had four tests. It passed too, with one
-training step of 1,707 tokens.
-
-What the run showed:
+What the runs showed, for the two models:
 
 - **The training prompts were the prompts that Tinker sampled from.** The plan
   reported `num_exact_examples` equal to the number of examples and
@@ -447,7 +501,7 @@ What the run showed:
   token limit did not stop ended with the stop token. The renderer reported
   `stop_sequence` for each of them.
 - **Tool calls on the native transport.** The model wrote the tool call in the
-  XML format of Qwen3.5. The renderer parsed it, and CAMEL ran the tool.
+  XML format. The renderer parsed it, and CAMEL ran the tool.
 - **The asynchronous client.** `ChatAgent.astep` completed a step with a tool.
   The records had the agent ID of the tag.
 - **`top_k`, `timeout`, and `n`.** The SDK accepted `top_k=50` and a time limit
@@ -455,10 +509,20 @@ What the run showed:
   sampled tokens of the two choices.
 - **Training.** `train` made a LoRA training client and ran four steps in two
   epochs.
-  - The learning rate decreased linearly from `1e-5` to `2.5e-6`.
+  - The learning rate decreased linearly from `1e-4` to `2.5e-5`.
   - Each epoch ended with a validation pass (`forward`).
   - `tokens_used` was equal to `plan.planned_tokens`.
-  - `train` saved a sampler checkpoint with a lifetime of 3600 seconds.
+  - `train` saved a sampler checkpoint and a training state. The two had a
+    lifetime of 3600 seconds.
+- **Training that continues from a checkpoint.** One run continued from the
+  sampler path, and one run continued from the state path.
+  - The first step of a continued run trains the same example as the first
+    step of the first run. A new adapter gives the loss of the base model for
+    this example. The continued runs gave a much smaller loss. See the table.
+  - The loss was the same number for the sampler path and for the state path.
+  - Tinker reported the base model and the LoRA rank of the checkpoint. The
+    run kept rank 4, although the configuration had rank 32.
+  - `create_tinker_model` loaded the checkpoint of each continued run.
 - **The checkpoint.** `create_tinker_model` loaded the checkpoint path on the
   native transport and on the `"openai"` transport. The two transports sampled
   from it.
@@ -470,16 +534,25 @@ What the run showed:
     recorded response. The plan had no exact example, because the endpoint
     returns no token IDs.
   - The endpoint accepted a base model name.
-  - The endpoint counted 331 and 388 prompt tokens for the two requests of the
-    step. The renderer gives 322 and 379 for the same requests. See
+  - For the prompt tokens of the endpoint and of the renderer, see
     [Tool declaration difference](#tool-declaration-difference).
 - **A response that stops at `max_tokens`.** The two choices of the request
   with `n=2` stopped in the reasoning, at 48 tokens. The renderer did not parse
   them, and the full text was in `content`. `finish_reason` was `"length"`.
 
+We also ran `examples/minimal_loop.py --train` with `Qwen/Qwen4-35B-A3B`:
+
+- The agent answered the four questions correctly. Two responses had two tool
+  calls each.
+- The plan had 8 examples, and all were exact.
+- Training used 6,622 tokens.
+- The trained checkpoint answered the last question correctly.
+- The recorded sampling used 2,878 prompt tokens and 441 response tokens.
+
 What the live tests do not operate:
 
-- Models other than `Qwen/Qwen3.5-4B`.
+- Models other than these two. No model with the `qwen3` renderer can be
+  sampled on Tinker now.
 - A training run on records from the `"openai"` transport. The live tests do
   only the dry run for these records.
 - The stored credentials of the SDK.
