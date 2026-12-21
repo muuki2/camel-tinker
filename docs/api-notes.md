@@ -58,12 +58,19 @@ Sources:
     We reproduced this in a new environment on 2026-12-20.
   - Thus, the requirements of camel-tinker contain `mcp<2`. Remove this limit
     when camel-ai supports mcp 2.x.
+  - On 2026-12-21, the `master` branch of camel-ai and the pre-release
+    0.2.91a7 declare `mcp>=1.3.0,<2`. Thus, the next stable release of camel-ai
+    has this limit itself. The camel-ai report is
+    <https://github.com/camel-ai/camel/issues/4506>.
 - **camel-ai 0.2.90 does not import with openai below 1.99.2.**
   - camel-ai declares `openai>=1.86.0`.
   - `camel/types/openai_types.py` imports
     `ChatCompletionMessageFunctionToolCall`. openai has this name only from
     version 1.99.2.
   - Thus, the requirements of camel-tinker contain `openai>=1.99.2`.
+  - On 2026-12-21, the `master` branch of camel-ai declares
+    `openai>=1.86.0,<3`. The lower limit is thus still incorrect. camel-ai
+    0.2.90 has no upper limit, and all tests pass with openai 3.74.1.
 - **Direct imports.** camel-tinker imports `tinker`, `torch`, and `pydantic`.
   The requirements name them, although tinker-cookbook and openai install them
   too.
@@ -122,6 +129,10 @@ Files:
     `build_conversations` starts a new conversation there.
   - `tests/test_render_match.py` contains an xfail test for this order. When
     camel-ai corrects the order, this test passes.
+  - camel-ai has a report for this problem:
+    <https://github.com/camel-ai/camel/issues/4340>. A correction is in
+    pull request 4342. On 2026-12-21, the two were open, and the `master`
+    branch had the problem.
 - **Timeout.** `OpenAICompatibleModel` uses `timeout`, or the `MODEL_TIMEOUT`
   environment variable, or 180 seconds. It applies this value only to a client
   that it makes itself. For the `"openai"` transport, camel-tinker makes the
@@ -353,7 +364,12 @@ gives one newline more:
 
     <think>\nI should call add.\n</think>\n\n\n<tool_call>...
 
-The cause: its `has_text` check counts the think block as text.
+The cause: its `has_text` check counts the think block as text. On 2026-12-21,
+the `main` branch of tinker-cookbook had the same code, and tinker-cookbook
+had no report for this difference.
+
+`Qwen3_5Renderer` does not have this difference. We examined five types of
+turn: with and without reasoning, text, and a tool call.
 
 The effect: if training renders such a turn again from text, the model learns
 a newline that it did not write.

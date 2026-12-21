@@ -283,7 +283,8 @@ conversations = build_conversations("runs/t.jsonl", transform=strip_hint)
   more tool rounds. In the next step, the final answer comes before the second
   tool round. `build_conversations` then starts a new conversation at that
   step, and it logs the same warning. The training data stays the same as the
-  data that the model saw.
+  data that the model saw. camel-ai has a report for this problem:
+  <https://github.com/camel-ai/camel/issues/4340>.
 - Two identical requests are two different samples. For example, if you ask a
   new agent the same question three times, you get three conversations.
 - Give each conversation its own run ID or agent ID. If conversations with the

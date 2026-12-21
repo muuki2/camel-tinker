@@ -202,7 +202,7 @@ def test_training_stays_exact_when_camel_reorders_the_history(tmp_path: Path) ->
     reason="camel-ai 0.2.90 BaseModelBackend.preprocess_messages puts the final answer of a "
     "step before the second tool round of that step when it sends the history in the next "
     "step. That request does not continue the previous request, so build_conversations "
-    "starts a new conversation there.",
+    "starts a new conversation there. Upstream report: camel-ai/camel#4340.",
     strict=False,
 )
 def test_a_step_with_two_tool_rounds_stays_one_conversation(tmp_path: Path) -> None:

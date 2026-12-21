@@ -6,6 +6,11 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The docs give the camel-ai reports for the history order problem and for the
+  `mcp` import problem, and the state of the corrections on 2026-12-21.
+
 ## [0.1.0] - 2026-12-21
 
 This is the first version.
