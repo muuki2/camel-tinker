@@ -1,10 +1,10 @@
-"""Conversion between OpenAI-format chat messages and tinker-cookbook renderers.
+"""Conversion between chat messages in the OpenAI format and tinker-cookbook renderers.
 
-CAMEL agents speak the OpenAI chat format. Tinker models see tokens produced by a
-tinker-cookbook :class:`~tinker_cookbook.renderers.Renderer`. Everything that turns
-one into the other lives here, so that the native transport (inference) and the
-trainer render a conversation through the same code. A mismatch between the two
-would silently degrade a fine-tune.
+CAMEL agents use the OpenAI chat format. A Tinker model gets tokens that a
+tinker-cookbook :class:`~tinker_cookbook.renderers.Renderer` makes. All code that
+changes one into the other is in this module. Thus, the native transport
+(inference) and the trainer render a conversation with the same code. If the two
+were different, the trained model would be worse, and no error would tell you.
 """
 
 from __future__ import annotations
@@ -60,23 +60,23 @@ OpenAITool = dict[str, Any]
 """A tool definition in OpenAI Chat Completions format (``{"type": "function", ...}``)."""
 
 TRAINABLE_KEY = "trainable"
-"""Optional boolean key on assistant messages; ``False`` excludes the turn from the loss."""
+"""An optional boolean key on assistant messages. ``False`` removes the turn from the loss."""
 
 SAMPLED_KEY = "tinker_sampled"
-"""Optional key on assistant messages holding the token ids the model sampled.
+"""An optional key on assistant messages. It contains the token IDs that the model sampled.
 
-Its value is a dict with ``token_ids``, ``base_model``, ``renderer``,
-``signature`` (see :func:`assistant_signature`) and, if the record has it,
-``prompt_sha256`` (see :func:`prompt_fingerprint`). The dataset builder sets it
-from native-transport records."""
+Its value is a dict with ``token_ids``, ``base_model``, ``renderer``, and
+``signature`` (see :func:`assistant_signature`). If the record has
+``prompt_sha256``, the dict has it also (see :func:`prompt_fingerprint`). The
+dataset builder sets the key from the records of the native transport."""
 
 REASONING_SENT_KEY = "reasoning_sent"
-"""Optional boolean key on assistant messages; ``True`` if later requests sent the
-turn's reasoning back to the model.
+"""An optional boolean key on assistant messages.
 
-CAMEL does not send reasoning back, so a turn without this key loses its reasoning
-when it is part of the history of a later turn. The dataset builder sets the key
-for callers that do send it."""
+``True`` tells that later requests sent the reasoning of the turn back to the
+model. CAMEL does not send reasoning back. Thus, a turn without this key loses
+its reasoning when it is in the history of a later turn. The dataset builder
+sets the key for callers that send the reasoning back."""
 
 logger = logging.getLogger(__name__)
 
@@ -84,19 +84,20 @@ _THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
 class ConversionError(ValueError):
-    """A message or tool cannot be expressed in the renderer's format."""
+    """The format of the renderer cannot contain a message or a tool."""
 
 
 def resolve_renderer_name(base_model: str, renderer_name: str | None = None) -> str:
     """Return the renderer name to use for ``base_model``.
 
     Args:
-        base_model: Tinker base model name, for example ``"Qwen/Qwen3.5-4B"``.
-        renderer_name: Explicit renderer name. When given it is returned unchanged.
+        base_model: A Tinker base model name, for example ``"Qwen/Qwen3.5-4B"``.
+        renderer_name: A renderer name. If you give it, the function returns it
+            without a change.
 
     Returns:
-        ``renderer_name`` if given, otherwise the renderer tinker-cookbook recommends
-        for the model.
+        ``renderer_name`` if you give it. If not, the renderer that tinker-cookbook
+        recommends for the model.
     """
     if renderer_name:
         return renderer_name
@@ -104,14 +105,16 @@ def resolve_renderer_name(base_model: str, renderer_name: str | None = None) -> 
 
 
 def load_renderer(base_model: str, renderer_name: str | None = None) -> Renderer:
-    """Load the tokenizer for ``base_model`` and build its renderer.
+    """Load the tokenizer for ``base_model`` and make its renderer.
 
-    The tokenizer is downloaded from the Hugging Face Hub on first use (free, no
-    Tinker key needed) and cached by tinker-cookbook.
+    At the first use, the tokenizer comes from the Hugging Face Hub. This download
+    is free and does not need a Tinker key. tinker-cookbook keeps the tokenizer in
+    a cache.
 
     Args:
-        base_model: Tinker base model name, for example ``"Qwen/Qwen3.5-4B"``.
-        renderer_name: Renderer to use. Defaults to the one recommended for the model.
+        base_model: A Tinker base model name, for example ``"Qwen/Qwen3.5-4B"``.
+        renderer_name: The renderer to use. The default is the renderer that
+            tinker-cookbook recommends for the model.
 
     Returns:
         A tinker-cookbook renderer.
@@ -122,13 +125,13 @@ def load_renderer(base_model: str, renderer_name: str | None = None) -> Renderer
 
 
 def tool_specs_from_openai(tools: Sequence[Mapping[str, Any]]) -> list[ToolSpec]:
-    """Convert OpenAI tool definitions to tinker-cookbook tool specs.
+    """Change OpenAI tool definitions into tinker-cookbook tool specifications.
 
     Args:
-        tools: Tools in OpenAI format, as CAMEL sends them.
+        tools: Tools in the OpenAI format, as CAMEL sends them.
 
     Returns:
-        One :class:`~tinker_cookbook.renderers.ToolSpec` per tool.
+        One :class:`~tinker_cookbook.renderers.ToolSpec` for each tool.
 
     Raises:
         ConversionError: If a tool is not a function tool or has no name.
@@ -152,14 +155,14 @@ def tool_specs_from_openai(tools: Sequence[Mapping[str, Any]]) -> list[ToolSpec]
 
 
 def prompt_fingerprint(prompt: tinker.ModelInput) -> str:
-    """Return the SHA-256 of a prompt's token ids.
+    """Return the SHA-256 of the token IDs of a prompt.
 
-    The native transport records it for every call. Training compares it with the
-    prompt it rebuilds, which shows whether the model is trained on the prompt it
-    saw at inference.
+    The native transport records it for each call. Training compares it with the
+    prompt that it makes again. The result shows if the model trains on the prompt
+    that it saw at inference.
 
     Args:
-        prompt: A text-only model input.
+        prompt: A model input that contains only text.
 
     Returns:
         A hex digest.
@@ -169,13 +172,13 @@ def prompt_fingerprint(prompt: tinker.ModelInput) -> str:
 
 
 def split_reasoning(content: str) -> tuple[str | None, str]:
-    """Split ``<think>...</think>`` blocks out of message content.
+    """Divide message content into the ``<think>...</think>`` blocks and the other text.
 
     Args:
-        content: Message text, possibly containing think blocks.
+        content: The message text. It can contain think blocks.
 
     Returns:
-        ``(reasoning, text)``. ``reasoning`` is ``None`` when there was no think block.
+        ``(reasoning, text)``. ``reasoning`` is ``None`` if there is no think block.
     """
     blocks = _THINK_BLOCK.findall(content)
     if not blocks:
@@ -187,8 +190,9 @@ def split_reasoning(content: str) -> tuple[str | None, str]:
 def strip_reasoning(message: Mapping[str, Any]) -> OpenAIMessage:
     """Return a copy of ``message`` without reasoning.
 
-    CAMEL never sends an assistant's earlier reasoning back to the model, so this is
-    how assistant turns appear in the history of later requests.
+    CAMEL does not send the earlier reasoning of an assistant back to the model.
+    Thus, the result is the form that an assistant turn has in the history of later
+    requests.
     """
     stripped = dict(message)
     stripped.pop("reasoning_content", None)
@@ -200,7 +204,7 @@ def strip_reasoning(message: Mapping[str, Any]) -> OpenAIMessage:
 
 
 def _text_of(content: Any, *, role: str) -> str:
-    """Flatten OpenAI message content to text."""
+    """Change OpenAI message content into plain text."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -251,29 +255,34 @@ def to_renderer_messages(
     tools: Sequence[Mapping[str, Any]] | None,
     renderer: Renderer,
 ) -> list[Message]:
-    """Convert an OpenAI-format conversation to renderer messages.
+    """Change a conversation in the OpenAI format into renderer messages.
 
-    A leading system message is merged with the tool definitions through
-    ``renderer.create_conversation_prefix_with_tools``. This is the tinker-cookbook
-    form of a tool declaration: the function object only, without the OpenAI
-    ``{"type": "function"}`` wrapper and without ``strict``. Inference and training
-    both use it. Assistant ``reasoning_content`` becomes a thinking part.
-    Tool results get their function name from the matching tool call, since some
-    renderers need it and CAMEL does not send it.
+    These rules apply:
+
+    * If there are tools, ``renderer.create_conversation_prefix_with_tools`` makes
+      the start of the conversation. It puts the tool definitions and the text of
+      the first system message together. This is the tinker-cookbook form of a tool
+      declaration. It contains the function object only. It does not contain the
+      OpenAI ``{"type": "function"}`` wrapper or ``strict``. Inference and training
+      use the same form.
+    * If there are no tools, the first system message stays as it is.
+    * The ``reasoning_content`` of an assistant message becomes a thinking part.
+    * A tool result gets its function name from the tool call that has the same ID.
+      Some renderers need the name, and CAMEL does not send it.
 
     Args:
-        messages: Messages in OpenAI format.
-        tools: Tool definitions in OpenAI format, or ``None``.
-        renderer: The renderer that will tokenize the result.
+        messages: Messages in the OpenAI format.
+        tools: Tool definitions in the OpenAI format, or ``None``.
+        renderer: The renderer that makes the tokens from the result.
 
     Returns:
-        Messages ready for ``renderer.build_generation_prompt`` or
+        Messages for ``renderer.build_generation_prompt`` or
         ``renderer.build_supervised_example``.
 
     Raises:
-        ConversionError: If a message uses a feature the renderer cannot express,
-            such as images, unknown roles, malformed tool calls, or tools with a
-            renderer that has no tool-calling format.
+        ConversionError: If the renderer cannot express a part of a message.
+            Examples are images, unknown roles, malformed tool calls, and tools
+            with a renderer that has no format for tool calls.
     """
     remaining = list(messages)
     converted: list[Message] = []
@@ -345,18 +354,21 @@ def _assistant_to_renderer(message: Mapping[str, Any], tool_names: dict[str, str
 
 
 def renderer_message_to_openai(message: Message) -> OpenAIMessage:
-    """Convert a parsed assistant message from a renderer to OpenAI format.
+    """Change a parsed assistant message from a renderer into the OpenAI format.
 
-    Thinking parts become ``reasoning_content``. Tool calls without an id get a
-    fresh one, because CAMEL matches tool results to calls by id. Tool calls the
-    renderer could not parse are kept as raw text in ``content``, so nothing the
-    model wrote is lost.
+    These rules apply:
+
+    * Thinking parts become ``reasoning_content``.
+    * A tool call without an ID gets a new ID, because CAMEL uses the ID to connect
+      a tool result to its call.
+    * A tool call that the renderer could not parse stays as text in ``content``.
+      Thus, all text that the model wrote stays in the message.
 
     Args:
-        message: A message returned by ``renderer.parse_response``.
+        message: A message that ``renderer.parse_response`` returned.
 
     Returns:
-        An assistant message in OpenAI format.
+        An assistant message in the OpenAI format.
     """
     content = message.get("content", "")
     texts: list[str] = []
@@ -396,15 +408,15 @@ def renderer_message_to_openai(message: Message) -> OpenAIMessage:
 
 
 def assistant_signature(message: Mapping[str, Any], *, include_reasoning: bool = False) -> str:
-    """Fingerprint an assistant message by what it says and which tools it calls.
+    """Return a fingerprint of the text and the tool calls of an assistant message.
 
-    Whitespace around the text, ``<think>`` blocks and the formatting of tool
-    arguments are ignored, so the copy CAMEL sends back in later requests has the
-    same signature as the response it came from.
+    The fingerprint ignores the whitespace around the text, the ``<think>`` blocks,
+    and the format of the tool arguments. Thus, the copy that CAMEL sends back in
+    later requests has the same signature as the response that it came from.
 
     Args:
-        message: An assistant message in OpenAI format.
-        include_reasoning: Also fingerprint ``reasoning_content``.
+        message: An assistant message in the OpenAI format.
+        include_reasoning: Also include ``reasoning_content`` in the fingerprint.
 
     Returns:
         A hex digest.
@@ -432,10 +444,11 @@ def assistant_signature(message: Mapping[str, Any], *, include_reasoning: bool =
 def _sampled_tokens(
     message: Mapping[str, Any], *, base_model: str | None, renderer_name: str | None
 ) -> list[int] | None:
-    """Return the token ids the model sampled for ``message``, if they still apply.
+    """Return the token IDs that the model sampled for ``message``, if they still apply.
 
-    The ids apply when they were produced by the same base model and renderer, and
-    the message has not been edited since (for example by a dataset transform).
+    The IDs apply if the same base model and the same renderer made them, and if
+    the message did not change after that. A dataset transform, for example, can
+    change the message.
     """
     sampled = message.get(SAMPLED_KEY)
     if not isinstance(sampled, Mapping):
@@ -461,16 +474,20 @@ def _sampled_tokens(
 
 
 class CheckedExample(NamedTuple):
-    """One supervised example and how it compares with inference.
+    """One supervised example and the result of its comparison with inference.
 
     Attributes:
-        model_input: The prompt followed by the assistant turn.
-        weights: One loss weight per token; non-zero on the turn only.
-        exact: ``True`` if the example is proven equal to inference: the prompt has
-            the fingerprint the native transport recorded, and the turn is the
-            sampled tokens. ``False`` if the prompt differs from the recorded one.
-            ``None`` if there is nothing to compare with (no recorded fingerprint,
-            or a turn that was re-rendered from text).
+        model_input: The prompt, then the assistant turn.
+        weights: One loss weight for each token. Only the tokens of the turn have a
+            weight that is not zero.
+        exact: The result of the comparison:
+
+            * ``True``: The example is the same as inference. The prompt has the
+              fingerprint that the native transport recorded, and the turn is the
+              sampled tokens.
+            * ``False``: The prompt is different from the recorded prompt.
+            * ``None``: There is no data for a comparison. The record has no
+              fingerprint, or the trainer rendered the turn again from text.
     """
 
     model_input: tinker.ModelInput
@@ -486,36 +503,40 @@ def conversation_to_examples(
     base_model: str | None = None,
     renderer_name: str | None = None,
 ) -> list[tuple[tinker.ModelInput, torch.Tensor]]:
-    """Render a conversation into supervised examples with loss on assistant turns.
+    """Render a conversation into supervised examples, with loss on the assistant turns.
 
-    Each trainable assistant turn becomes one example: the prompt the model saw
-    for that turn, followed by the turn itself. Only the turn's own tokens get
-    non-zero weight. The prompt is built with ``renderer.build_generation_prompt``
-    from the history, exactly as the native transport builds it at inference.
-    Earlier assistant turns lose their reasoning, because CAMEL does not send it
-    back to the model, unless they carry ``"reasoning_sent": True``.
+    Each trainable assistant turn becomes one example. The example contains the
+    prompt that the model saw for that turn, then the turn. Only the tokens of the
+    turn have a weight that is not zero.
 
-    The turn itself is taken from the token ids the model sampled when the
-    message carries them (the native transport records them) and they match
-    ``base_model`` and ``renderer_name``. This avoids re-tokenization drift.
-    Otherwise the turn is re-rendered from its text with
-    ``renderer.build_supervised_examples``.
+    ``renderer.build_generation_prompt`` makes the prompt from the history, as the
+    native transport makes it at inference. Earlier assistant turns lose their
+    reasoning, because CAMEL does not send it back to the model. A turn with
+    ``"reasoning_sent": True`` keeps its reasoning.
 
-    One example per turn costs more tokens than packing a conversation into one
-    sequence, but it reproduces the inference-time prompt exactly for every
-    renderer, including those that rewrite history.
+    The turn comes from the token IDs that the model sampled, if the message has
+    them and they agree with ``base_model`` and ``renderer_name``. The native
+    transport records these IDs. This prevents a difference that a second
+    tokenization can cause. If the message has no such IDs,
+    ``renderer.build_supervised_examples`` renders the turn again from its text.
+
+    One example for each turn costs more tokens than one sequence for a full
+    conversation. But it gives the same prompt as inference for each renderer. This
+    includes the renderers that change the history.
 
     Args:
-        messages: The conversation in OpenAI format. Assistant messages may carry
-            ``"trainable": False`` to be excluded from the loss.
-        tools: Tool definitions in OpenAI format, or ``None``.
-        renderer: The renderer the model uses at inference.
-        base_model: Base model of ``renderer``'s tokenizer; needed to use sampled tokens.
-        renderer_name: Registry name of ``renderer``; needed to use sampled tokens.
+        messages: The conversation in the OpenAI format. An assistant message with
+            ``"trainable": False`` gets no loss.
+        tools: Tool definitions in the OpenAI format, or ``None``.
+        renderer: The renderer that the model uses at inference.
+        base_model: The base model of the tokenizer of ``renderer``. The function
+            needs it to use the sampled tokens.
+        renderer_name: The registry name of ``renderer``. The function needs it to
+            use the sampled tokens.
 
     Returns:
-        ``(model_input, weights)`` pairs, as tinker-cookbook's
-        ``build_supervised_example`` returns them.
+        ``(model_input, weights)`` pairs, as ``build_supervised_example`` of
+        tinker-cookbook returns them.
     """
     checked = conversation_to_checked_examples(
         messages, tools, renderer, base_model=base_model, renderer_name=renderer_name
@@ -531,18 +552,18 @@ def conversation_to_checked_examples(
     base_model: str | None = None,
     renderer_name: str | None = None,
 ) -> list[CheckedExample]:
-    """Do what :func:`conversation_to_examples` does and compare with inference.
+    """Do the work of :func:`conversation_to_examples` and compare with inference.
 
-    For a turn with sampled tokens, the rebuilt prompt is compared with the
-    fingerprint that the native transport recorded for the call (see
-    :func:`prompt_fingerprint`). A difference means the model would be trained on
-    a prompt it did not see. That is expected after a dataset transform edited an
-    earlier message, and is a defect otherwise.
+    For a turn with sampled tokens, the function makes the prompt again. It
+    compares this prompt with the fingerprint that the native transport recorded
+    for the call (see :func:`prompt_fingerprint`). If they are different, the model
+    would train on a prompt that it did not see. This is not an error if a dataset
+    transform changed an earlier message. In all other cases, it is a defect.
 
-    Takes the arguments of :func:`conversation_to_examples`.
+    The function takes the arguments of :func:`conversation_to_examples`.
 
     Returns:
-        One :class:`CheckedExample` per example.
+        One :class:`CheckedExample` for each example.
     """
     examples: list[CheckedExample] = []
     for index, message in enumerate(messages):

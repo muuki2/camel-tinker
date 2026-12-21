@@ -1,33 +1,44 @@
-"""Record every chat-completion request and response to a JSONL file.
+"""Record each chat-completion request and each response to a JSONL file.
 
-A :class:`TrajectoryRecorder` owns one JSONL file. Wrap an OpenAI-shaped client
-with :meth:`TrajectoryRecorder.wrap` (or let
-:func:`camel_tinker.create_tinker_model` do it) and every call through the client
-appends one line: run id, agent id, timestamp, the messages and tool definitions
-sent, the sampling parameters, the response message with its tool calls, token
-usage, and for the native transport the sampled token ids.
+A :class:`TrajectoryRecorder` owns one JSONL file. Wrap a client that has the
+shape of an OpenAI client with :meth:`TrajectoryRecorder.wrap`.
+:func:`camel_tinker.create_tinker_model` can do this for you. Each call through
+the client then adds one line to the file. The line contains these items:
 
-Several agents usually share one model in a run. Tell their calls apart either by
-giving each agent its own backend with a fixed ``agent_id``, or by running each
-agent inside ``with recorder.tag(agent_id=...)``. The tag is a context variable:
-it follows asyncio tasks created inside the block, but a new thread starts without
-it. Set the tag inside threads you start. CAMEL itself starts a thread for
-``ChatAgent(step_timeout=...)``, which no tag reaches: give such agents a fixed
-``agent_id`` and mark runs with :meth:`TrajectoryRecorder.new_run`. The recorder
-logs a warning the first time an untagged call arrives while tags are in use.
+* the run ID, the agent ID, and the time
+* the messages and the tool definitions of the request
+* the sampling parameters
+* the response message, with its tool calls
+* the token usage
+* for the native transport, the sampled token IDs
 
-Writes are serialized by a lock per file, so one recorder (or several pointing at
-the same file) can be used from many threads and asyncio tasks at once. Separate
-processes should write separate files.
+Usually, many agents use one model in a run. To identify the calls of each
+agent, use one of these two methods:
 
-A recorder only appends. If the file ends with an incomplete line, as a killed
-writer or a failed write leaves it, the recorder starts the next record on a new
-line, so the record does not join the incomplete line and get lost with it.
+* Give each agent its own backend with a fixed ``agent_id``.
+* Run each agent in a ``with recorder.tag(agent_id=...)`` block.
 
-A record holds the run id and the agent id that were in effect when the call
-started. If a record cannot be written, for example because the disk is full, the
-call raises that error although the model has answered: a run that cannot record
-its calls stops. If the model call itself failed, its own error is raised.
+The tag is a context variable. An asyncio task that starts in the block gets the
+tag. A new thread does not get the tag. Thus, set the tag in each thread that
+you start. CAMEL starts a thread for ``ChatAgent(step_timeout=...)``, and no tag
+gets to this thread. Give these agents a fixed ``agent_id``, and use
+:meth:`TrajectoryRecorder.new_run` for the runs. If tags are in use and a call
+arrives without a tag, the recorder logs a warning one time.
+
+A lock for each file puts the writes in sequence. Thus, many threads and asyncio
+tasks can use one recorder at the same time. They can also use more than one
+recorder for the same file. Use a different file for each process.
+
+A recorder only adds lines to the file. A writer that stopped or a write that
+failed can leave an incomplete line at the end of the file. The recorder then
+starts the next record on a new line. If it did not, the record would join the
+incomplete line, and a reader would lose the record.
+
+A record contains the run ID and the agent ID that apply when the call starts.
+If the recorder cannot write a record, the call raises that error, although the
+model gave a response. An example is a full disk. Thus, a run that cannot record
+its calls stops. If the model call fails, the call raises the error of the model
+call.
 """
 
 from __future__ import annotations
@@ -59,12 +70,12 @@ __all__ = [
 ]
 
 RECORD_SCHEMA_VERSION = 1
-"""Version of the JSONL record layout; bumped on incompatible changes."""
+"""The version of the JSONL record layout. It increases with each incompatible change."""
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_AGENT_ID = "default"
-"""Agent id recorded when a call has neither a fixed agent id nor a tag."""
+"""The agent ID of a record if the call has no fixed agent ID and no tag."""
 
 # Request fields never written to disk: they can carry credentials.
 _UNRECORDED_FIELDS = frozenset({"extra_headers", "extra_query", "extra_body", "timeout"})
@@ -80,7 +91,7 @@ def _lock_for(path: Path) -> threading.Lock:
 
 
 def _ends_mid_line(handle: BinaryIO) -> bool:
-    """Whether the open file has content that does not end with a newline."""
+    """Return ``True`` if the open file has content that does not end with a newline."""
     try:
         if handle.seek(0, os.SEEK_END) == 0:
             return False
@@ -93,8 +104,9 @@ def _ends_mid_line(handle: BinaryIO) -> bool:
 def encode_json_line(value: Any) -> bytes:
     """Return ``value`` as one JSON line in UTF-8.
 
-    Text that UTF-8 cannot hold (a lone surrogate) is written with JSON escapes
-    instead. Both forms read back to the same value.
+    UTF-8 cannot contain some text, for example a lone surrogate. The function
+    writes this text with JSON escapes. A reader gets the same value from the two
+    forms.
     """
     try:
         return (json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8")
@@ -103,13 +115,13 @@ def encode_json_line(value: Any) -> bytes:
 
 
 def is_unset(value: Any) -> bool:
-    """Whether ``value`` is the OpenAI client's marker for an argument not given."""
+    """Return ``True`` if ``value`` is the OpenAI marker for an argument without a value."""
     return type(value).__name__ in ("NotGiven", "Omit")
 
 
 @dataclass(frozen=True)
 class _Tags:
-    """The run and agent a call belongs to, read when the call starts."""
+    """The run and the agent of a call, as they are when the call starts."""
 
     run_id: str
     agent_id: str | None
@@ -117,7 +129,7 @@ class _Tags:
 
 
 def _jsonable(value: Any) -> Any:
-    """Convert request and response values to plain JSON types."""
+    """Change request values and response values into plain JSON types."""
     if value is None or isinstance(value, str | int | float | bool):
         return value
     if isinstance(value, BaseModel):
@@ -156,10 +168,11 @@ def _choice_fields(
 
 
 def _response_fields(response: Any) -> dict[str, Any]:
-    """Extract the recorded fields from a ChatCompletion (or a dict shaped like one).
+    """Get the recorded fields from a ChatCompletion, or from a dict with the same shape.
 
-    The first choice fills ``response``, ``finish_reason`` and ``tinker``. Further
-    choices (``n > 1``) go to ``alternatives``, each with the same three fields.
+    The first choice gives ``response``, ``finish_reason``, and ``tinker``. The
+    other choices (``n > 1``) go to ``alternatives``. Each of them has the same
+    three fields.
     """
     dump = _jsonable(response)
     if not isinstance(dump, dict):
@@ -185,12 +198,13 @@ def _response_fields(response: Any) -> dict[str, Any]:
 
 
 class TrajectoryRecorder:
-    """Append chat-completion calls to a JSONL file, tagged by run and agent.
+    """Add chat-completion calls to a JSONL file, with a run ID and an agent ID.
 
     Args:
-        path: The JSONL file. Created on first write; existing content is kept.
-        run_id: Run id for calls made outside any ``tag(run_id=...)`` block.
-            Defaults to a fresh random id. Change it with :meth:`new_run`.
+        path: The JSONL file. The first write makes the file. The recorder keeps
+            the content that the file has.
+        run_id: The run ID for calls that are not in a ``tag(run_id=...)`` block.
+            The default is a new random ID. To change it, use :meth:`new_run`.
 
     Example:
         >>> recorder = TrajectoryRecorder("runs/trajectories.jsonl")
@@ -215,31 +229,31 @@ class TrajectoryRecorder:
 
     @property
     def run_id(self) -> str:
-        """The run id in effect here: the innermost ``tag(run_id=...)``, else the default."""
+        """The run ID that applies here: the innermost ``tag(run_id=...)`` or the default."""
         return self._run_tag.get() or self._run_id
 
     def new_run(self, run_id: str | None = None) -> str:
-        """Start a new default run and return its id.
+        """Start a new default run and return its ID.
 
         Args:
-            run_id: The id to use. Defaults to a fresh random id.
+            run_id: The ID to use. The default is a new random ID.
 
         Returns:
-            The new run id.
+            The new run ID.
         """
         self._run_id = run_id or uuid.uuid4().hex
         return self._run_id
 
     @contextlib.contextmanager
     def tag(self, *, agent_id: str | None = None, run_id: str | None = None) -> Iterator[None]:
-        """Tag calls made inside the block with an agent id and/or a run id.
+        """Give an agent ID, a run ID, or the two to the calls in the block.
 
-        Tags nest; an inner tag overrides an outer one. A client wrapped with a
-        fixed ``agent_id`` keeps it regardless of tags.
+        You can put a tag block in a tag block. The inner tag has priority. A client
+        that has a fixed ``agent_id`` keeps this ID. A tag does not change it.
 
         Args:
-            agent_id: Agent id for calls in the block.
-            run_id: Run id for calls in the block.
+            agent_id: The agent ID for the calls in the block.
+            run_id: The run ID for the calls in the block.
         """
         self._tags_used = True
         agent_token = self._agent_tag.set(agent_id) if agent_id is not None else None
@@ -260,13 +274,15 @@ class TrajectoryRecorder:
         transport: str | None = None,
         asynchronous: bool = False,
     ) -> RecordingClient | AsyncRecordingClient:
-        """Wrap an OpenAI-shaped client so its chat completions are recorded.
+        """Wrap a client with the shape of an OpenAI client, to record its chat completions.
 
         Args:
-            client: An ``OpenAI``/``AsyncOpenAI`` client or a native Tinker client.
-            agent_id: Fixed agent id for every call through this client.
-            transport: Label stored with each record, for example ``"native"``.
-            asynchronous: ``True`` if ``client`` is async (``AsyncOpenAI``-shaped).
+            client: An ``OpenAI`` client, an ``AsyncOpenAI`` client, or a native Tinker
+                client.
+            agent_id: A fixed agent ID for each call through this client.
+            transport: A label that each record keeps, for example ``"native"``.
+            asynchronous: ``True`` if ``client`` is asynchronous (the shape of
+                ``AsyncOpenAI``).
 
         Returns:
             A client with the same ``chat.completions`` interface.
@@ -283,16 +299,16 @@ class TrajectoryRecorder:
         )
 
     def write(self, entry: Mapping[str, Any]) -> None:
-        """Append one record as a JSON line. Safe to call from any thread.
+        """Add one record as a JSON line. Each thread can call this method safely.
 
-        The record gets a ``seq`` field: this recorder's write counter, which
-        orders records written by the same recorder.
+        The record gets a ``seq`` field. This field is the write counter of this
+        recorder. It gives the sequence of the records that the same recorder wrote.
 
-        If the file ends with an incomplete line, the record starts on a new
-        line. The incomplete line stays in the file.
+        If the file ends with an incomplete line, the record starts on a new line.
+        The incomplete line stays in the file.
 
         Raises:
-            OSError: If the file cannot be written.
+            OSError: If the recorder cannot write to the file.
         """
         record = _jsonable(entry)
         with self._lock:
@@ -362,7 +378,7 @@ class TrajectoryRecorder:
 
 
 class _CallContext:
-    """What a recording proxy needs to write a record."""
+    """The data that a recording proxy needs to write a record."""
 
     def __init__(
         self, recorder: TrajectoryRecorder, agent_id: str | None, transport: str | None
@@ -372,12 +388,12 @@ class _CallContext:
         self.transport = transport
 
     def start(self, method: str, kwargs: Mapping[str, Any]) -> _PendingCall:
-        """Note the time and the tags of a call that is about to be made."""
+        """Keep the time and the tags of a call that starts now."""
         return _PendingCall(self, method, kwargs)
 
 
 class _PendingCall:
-    """A call in flight. Its record holds the tags in effect when it started."""
+    """A call that is in progress. Its record has the tags that applied when it started."""
 
     def __init__(self, ctx: _CallContext, method: str, kwargs: Mapping[str, Any]) -> None:
         self._ctx = ctx
@@ -400,11 +416,11 @@ class _PendingCall:
         )
 
     def succeeded(self, response: Any) -> None:
-        """Record the response. A failure to write the record is raised."""
+        """Record the response. If the recorder cannot write the record, raise that error."""
         self._record(response, None)
 
     def failed(self, error: BaseException) -> None:
-        """Record the error. A failure to write the record never hides ``error``."""
+        """Record the error. A failed write of the record does not hide ``error``."""
         try:
             self._record(None, error)
         except Exception:
@@ -417,7 +433,7 @@ def _refuse_stream(kwargs: Mapping[str, Any]) -> None:
 
 
 class _Completions:
-    """Records ``create`` and ``parse``; passes anything else through."""
+    """Records ``create`` and ``parse``. Other attributes come from the wrapped object."""
 
     def __init__(self, get_inner: Callable[[], Any], ctx: _CallContext, prefix: str) -> None:
         self._get_inner = get_inner
@@ -453,7 +469,7 @@ class _Completions:
         return self._call("parse", kwargs)
 
     def stream(self, **kwargs: Any) -> Any:
-        """Streaming cannot be recorded; always raises."""
+        """The recorder cannot record a stream. This method always raises an error."""
         raise NotImplementedError("recording streamed responses is not supported")
 
     def __getattr__(self, name: str) -> Any:
@@ -461,7 +477,7 @@ class _Completions:
 
 
 class _AsyncCompletions(_Completions):
-    """Async counterpart of :class:`_Completions`."""
+    """Asynchronous version of :class:`_Completions`."""
 
     _warned_sync = False
 
@@ -505,17 +521,18 @@ class _BetaNamespace:
 
 
 class RecordingClient:
-    """An OpenAI-shaped client that records its chat completions.
+    """A client with the shape of an OpenAI client that records its chat completions.
 
-    ``chat.completions.create`` and ``beta.chat.completions.parse`` are recorded;
-    other attributes pass through to the wrapped client. Streaming raises
-    :class:`NotImplementedError` because a partial stream cannot be recorded.
+    The client records ``chat.completions.create`` and
+    ``beta.chat.completions.parse``. Other attributes come from the wrapped client.
+    Streaming raises :class:`NotImplementedError`, because the recorder cannot
+    record a partial stream.
 
     Args:
         client: The client to wrap.
-        recorder: Where to write records.
-        agent_id: Fixed agent id for every call through this client.
-        transport: Label stored with each record.
+        recorder: The recorder that writes the records.
+        agent_id: A fixed agent ID for each call through this client.
+        transport: A label that each record keeps.
     """
 
     _completions_cls: type[_Completions] = _Completions
@@ -538,7 +555,7 @@ class RecordingClient:
 
     @property
     def wrapped(self) -> Any:
-        """The client being recorded."""
+        """The client that this object records."""
         return self._client
 
     def __getattr__(self, name: str) -> Any:
@@ -546,6 +563,6 @@ class RecordingClient:
 
 
 class AsyncRecordingClient(RecordingClient):
-    """Async counterpart of :class:`RecordingClient` (``AsyncOpenAI``-shaped)."""
+    """Asynchronous version of :class:`RecordingClient`, with the shape of ``AsyncOpenAI``."""
 
     _completions_cls = _AsyncCompletions

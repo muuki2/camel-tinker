@@ -1,4 +1,4 @@
-"""LoRA fine-tuning on Tinker from recorded conversations."""
+"""LoRA training on Tinker with recorded conversations."""
 
 from __future__ import annotations
 
@@ -33,11 +33,11 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 MIN_CHECKPOINT_TTL_SECONDS = 3600
-"""Shortest checkpoint expiry that Tinker accepts (tinker 0.43.0 documents one hour)."""
+"""The shortest checkpoint lifetime that Tinker accepts. tinker 0.43.0 documents one hour."""
 
 
 class TokenBudgetExceeded(RuntimeError):
-    """Training would send more tokens to Tinker than ``max_train_tokens`` allows."""
+    """Training would send more tokens to Tinker than ``max_train_tokens`` permits."""
 
 
 @dataclass(frozen=True)
@@ -45,51 +45,53 @@ class TrainConfig:
     """Settings for :func:`train`.
 
     Attributes:
-        base_model: Tinker base model to fine-tune, for example ``"Qwen/Qwen3.5-4B"``.
-            Must be the base model the conversations were sampled from.
-        max_train_tokens: Hard cap on tokens sent to Tinker's training API in the
-            whole run: every epoch's forward-backward passes plus validation
-            forward passes. Training refuses to start if the plan exceeds it.
-        lora_rank: LoRA rank of a new adapter. Not used with ``resume_from``: the
-            run keeps the rank of the checkpoint.
-        learning_rate: Peak Adam learning rate.
-        epochs: Passes over the training conversations.
-        batch_size: Examples per optimizer step. Each trainable assistant turn
-            is one example.
-        validation_split: Fraction of conversations held out for validation,
-            in ``[0, 1)``. Split by conversation, so turns of one conversation
-            never land on both sides.
-        renderer_name: Renderer; defaults to the one recommended for the base
-            model. Must match the renderer used at inference.
-        max_length: Skip examples longer than this many tokens. Long examples
-            are skipped rather than truncated, so the model never learns cut-off
-            turns.
-        lr_schedule: ``"linear"`` decreases the learning rate by the same amount
-            at each step, from ``learning_rate`` at the first step to
-            ``learning_rate / total_steps`` at the last. ``"constant"`` keeps the
-            learning rate fixed.
-        loss_reduction: ``"mean"`` normalizes each example's weights to sum to 1
-            (tinker-cookbook's default for supervised learning); ``"none"`` sums
-            the loss over tokens.
-        seed: Seed for the split, shuffling and LoRA initialization. With
-            ``resume_from`` there is no initialization: the run starts from the
-            weights of the checkpoint.
-        checkpoint_name: Name of the saved sampler checkpoint, and of the saved
-            training state; defaults to a timestamped name.
-        checkpoint_ttl_seconds: Expiry of the saved checkpoint and of the saved
-            training state in seconds, at least 3600 (Tinker's minimum). ``None``
-            keeps them.
-        resume_from: Checkpoint to continue from: the ``sampler_path`` or the
-            ``state_path`` of an earlier :class:`TrainResult`. The run then
-            trains the adapter of that checkpoint further instead of a new one.
-            The checkpoint must come from ``base_model``. The optimizer starts
-            new: its state is not restored. ``None`` trains a new adapter on the
-            base model.
+        base_model: The Tinker base model to train, for example
+            ``"Qwen/Qwen3.5-4B"``. It must be the base model that sampled the
+            conversations.
+        max_train_tokens: A hard limit on the tokens that the full run sends to
+            the Tinker training API. The limit includes the forward-backward
+            passes of each epoch and the validation forward passes. If the plan is
+            more than the limit, training does not start.
+        lora_rank: The LoRA rank of a new adapter. A run with ``resume_from`` does
+            not use it. That run keeps the rank of the checkpoint.
+        learning_rate: The highest Adam learning rate.
+        epochs: The number of passes through the training conversations.
+        batch_size: The number of examples in each optimizer step. Each trainable
+            assistant turn is one example.
+        validation_split: The fraction of the conversations that the run keeps for
+            validation, in ``[0, 1)``. The split is by conversation. Thus, the
+            turns of one conversation are all in the same part.
+        renderer_name: The renderer. The default is the renderer that
+            tinker-cookbook recommends for the base model. It must be the renderer
+            that inference used.
+        max_length: The run does not use examples that have more tokens than this.
+            It does not cut them. Thus, the model does not learn truncated turns.
+        lr_schedule: ``"linear"`` decreases the learning rate by the same quantity
+            at each step. The rate goes from ``learning_rate`` at the first step
+            to ``learning_rate / total_steps`` at the last step. ``"constant"``
+            keeps the learning rate the same.
+        loss_reduction: ``"mean"`` scales the weights of each example so that
+            their sum is 1. This is the tinker-cookbook default for supervised
+            learning. ``"none"`` adds the loss of all tokens.
+        seed: The seed for the split, the sequence of the examples, and the LoRA
+            initialization. A run with ``resume_from`` has no initialization. It
+            starts from the weights of the checkpoint.
+        checkpoint_name: The name of the saved sampler checkpoint and of the saved
+            training state. The default is a name with the time.
+        checkpoint_ttl_seconds: The lifetime of the saved checkpoint and of the
+            saved training state, in seconds. The minimum is 3600, which is the
+            minimum of Tinker. With ``None``, they do not expire.
+        resume_from: The checkpoint to continue from. This is the ``sampler_path``
+            or the ``state_path`` of an earlier :class:`TrainResult`. The run then
+            trains the adapter of that checkpoint further. It does not make a new
+            adapter. The checkpoint must come from ``base_model``. The optimizer
+            starts new, because the run does not restore the optimizer state.
+            With ``None``, the run trains a new adapter on the base model.
         save_state: Also save the training state when the run ends
-            (``TrainResult.state_path``). The Tinker SDK documents the state
-            path as the path to continue from. Tinker also accepted a sampler
-            path when we tested it (2026-12-21), so this is off by default: a
-            state is one more stored checkpoint on Tinker.
+            (``TrainResult.state_path``). The Tinker SDK documents the state path
+            as the path to continue from. Tinker also accepted a sampler path when
+            we tested it (2026-12-21). Thus, the default is off, because a state
+            is one more stored checkpoint on Tinker.
     """
 
     base_model: str
@@ -144,20 +146,25 @@ class TrainConfig:
 
 @dataclass(frozen=True)
 class TrainingPlan:
-    """What a training run will do and cost, computed without calling Tinker.
+    """The work and the cost of a training run, calculated without a call to Tinker.
 
-    Token counts are model-input tokens, the unit Tinker bills for training.
+    The token counts are model-input tokens. Tinker charges for training in this
+    unit.
 
     ``num_exact_examples`` and ``num_prompt_mismatches`` compare the examples with
-    inference, for the examples that will be sent to Tinker (training and
-    validation). An example is exact if its prompt has the fingerprint that the
-    native transport recorded for the call and its turn is the sampled tokens. A
-    prompt mismatch means the model would be trained on a prompt that it did not
-    see. That is expected if a dataset transform edited an earlier message. An
-    example in neither count has nothing to compare with: its record has no
-    fingerprint (the OpenAI transport), or its turn was re-rendered from text.
+    inference. They count the examples that the run sends to Tinker (training and
+    validation):
 
-    ``resume_from`` is the checkpoint that the run continues from, or ``None``
+    * An example is exact if its prompt has the fingerprint that the native
+      transport recorded for the call, and its turn is the sampled tokens.
+    * A prompt mismatch tells you that the model would train on a prompt that it
+      did not see. This is not an error if a dataset transform changed an earlier
+      message.
+    * An example that is in neither count has no data for a comparison. Its record
+      has no fingerprint (the OpenAI transport), or the trainer rendered its turn
+      again from text.
+
+    ``resume_from`` is the checkpoint that the run continues from. It is ``None``
     for a new adapter on the base model.
     """
 
@@ -182,21 +189,21 @@ class TrainingPlan:
 
     @property
     def total_steps(self) -> int:
-        """Optimizer steps over the whole run."""
+        """The number of optimizer steps in the full run."""
         return self.steps_per_epoch * self.epochs
 
     @property
     def planned_tokens(self) -> int:
-        """Tokens the run sends to Tinker's training API, validation included."""
+        """The tokens that the run sends to the Tinker training API, with validation."""
         return self.epochs * (self.train_tokens_per_epoch + self.validation_tokens_per_epoch)
 
     @property
     def within_budget(self) -> bool:
-        """Whether :attr:`planned_tokens` fits in ``max_train_tokens``."""
+        """``True`` if :attr:`planned_tokens` is not more than ``max_train_tokens``."""
         return self.planned_tokens <= self.max_train_tokens
 
     def summary(self) -> str:
-        """One human-readable paragraph describing the plan."""
+        """Return one paragraph that describes the plan."""
         return (
             f"{self.num_conversations} conversations "
             f"({self.num_train_conversations} train, {self.num_validation_conversations} "
@@ -218,21 +225,24 @@ class TrainingPlan:
 
 @dataclass
 class TrainResult:
-    """Outcome of :func:`train`.
+    """The result of :func:`train`.
 
     Attributes:
-        plan: The plan the run followed.
-        dry_run: ``True`` if nothing was sent to Tinker.
-        sampler_path: ``tinker://`` path of the saved sampler checkpoint; load it
-            with :func:`camel_tinker.create_tinker_model`. ``None`` for a dry run.
-        state_path: ``tinker://`` path of the saved training state. ``None``
-            unless the run had ``save_state``. To train this adapter further,
-            give ``sampler_path`` or ``state_path`` to ``TrainConfig.resume_from``.
-        base_model: The base model that was fine-tuned.
-        renderer_name: The renderer used; pass it to ``create_tinker_model``.
-        tokens_used: Tokens sent to Tinker's training API.
-        metrics: One entry per optimizer step.
-        validation: One entry per epoch, when there is a validation split.
+        plan: The plan of the run.
+        dry_run: ``True`` if the run sent nothing to Tinker.
+        sampler_path: The ``tinker://`` path of the saved sampler checkpoint. Load
+            it with :func:`camel_tinker.create_tinker_model`. It is ``None`` for a
+            dry run.
+        state_path: The ``tinker://`` path of the saved training state. It is
+            ``None`` if the run did not have ``save_state``. To train this adapter
+            further, give ``sampler_path`` or ``state_path`` to
+            ``TrainConfig.resume_from``.
+        base_model: The base model that the run trained.
+        renderer_name: The renderer that the run used. Give it to
+            ``create_tinker_model``.
+        tokens_used: The tokens that the run sent to the Tinker training API.
+        metrics: One entry for each optimizer step.
+        validation: One entry for each epoch, if there is a validation split.
     """
 
     plan: TrainingPlan
@@ -272,7 +282,7 @@ def _split(
 
 @dataclass
 class _Datums:
-    """The examples of some conversations, ready for Tinker, with what was left out."""
+    """The examples of some conversations, prepared for Tinker, with the counts."""
 
     datums: list[tinker.Datum] = field(default_factory=list)
     skipped: int = 0
@@ -390,45 +400,48 @@ def train(
     service_client: _ServiceClientLike | None = None,
     renderer: Renderer | None = None,
 ) -> TrainResult:
-    """Fine-tune a LoRA adapter on Tinker and return the new sampler checkpoint.
+    """Train a LoRA adapter on Tinker and return the new sampler checkpoint.
 
-    Conversations are rendered with the same renderer the native transport uses
-    at inference. Every trainable assistant turn becomes one example whose loss
-    covers only that turn's tokens (see
+    The function renders the conversations with the renderer that the native
+    transport uses at inference. Each trainable assistant turn becomes one example.
+    The loss applies only to the tokens of that turn (see
     :func:`camel_tinker.rendering.conversation_to_examples`).
 
-    A run trains a new adapter on the base model. To train an adapter further,
-    give the ``sampler_path`` of its result to the next run
-    (``config.resume_from``).
+    A run trains a new adapter on the base model. To train an adapter further, give
+    the ``sampler_path`` of its result to the next run (``config.resume_from``).
 
     Args:
-        conversations: Output of :func:`camel_tinker.build_conversations`.
-        config: Training settings, including the token cap.
-        dry_run: Build the examples and report counts without calling Tinker.
-            Loads the tokenizer (a free download from the Hugging Face Hub). A
-            dry run raises neither error below: read ``plan.within_budget`` and
-            ``plan.num_train_examples`` instead.
-        service_client: Tinker service client to use. When omitted, the Tinker
-            SDK creates one. It reads the key from the ``TINKER_API_KEY``
-            environment variable, or else from the credentials its login stored.
-        renderer: Renderer to use instead of loading one; it must be the
-            renderer named by ``config.renderer_name`` (or the recommended one).
+        conversations: The output of :func:`camel_tinker.build_conversations`.
+        config: The training settings, with the token limit.
+        dry_run: Make the examples and report the counts without a call to Tinker.
+            A dry run loads the tokenizer, which is a free download from the
+            Hugging Face Hub. A dry run does not raise the errors below. Read
+            ``plan.within_budget`` and ``plan.num_train_examples``.
+        service_client: The Tinker service client to use. If you do not give one,
+            the Tinker SDK makes one. The SDK reads the key from the
+            ``TINKER_API_KEY`` environment variable. If the variable is not set,
+            the SDK uses the credentials that its login stored.
+        renderer: A renderer to use, so that the function does not load one. It
+            must be the renderer that ``config.renderer_name`` names, or the
+            recommended renderer.
 
     Returns:
-        The plan, metrics and, unless ``dry_run``, the sampler checkpoint path.
-        With ``config.save_state``, also the path of the training state.
+        The plan and the metrics. If the run is not a dry run, the result also has
+        the path of the sampler checkpoint. With ``config.save_state``, it also has
+        the path of the training state.
 
     Raises:
-        TokenBudgetExceeded: If the run would exceed ``config.max_train_tokens``.
-            Raised before any training call.
-        ValueError: If there is nothing to train on, or if Tinker reports
-            another base model for the checkpoint of ``config.resume_from``.
-            Raised before any training call.
-        Exception: An error of a Tinker call during training is raised as it is.
-            No checkpoint is saved then, and the tokens already sent are spent.
-            If the error occurs when the training state is saved
-            (``config.save_state``), the sampler checkpoint is saved already. The
-            error then has a note with its path.
+        TokenBudgetExceeded: If the run would send more tokens than
+            ``config.max_train_tokens``. The function raises it before a training
+            call.
+        ValueError: If there is no example to train on, or if Tinker reports a
+            different base model for the checkpoint of ``config.resume_from``. The
+            function raises it before a training call.
+        Exception: If a Tinker call fails during training, the function raises
+            that error without a change. Then it saves no checkpoint, and Tinker
+            charges for the tokens that the run sent. If the error occurs when the
+            function saves the training state (``config.save_state``), the sampler
+            checkpoint exists already. The error then has a note with the path.
     """
     conversation_list = list(conversations)
     plan, train_datums, val_datums = _prepare(conversation_list, config, renderer)
@@ -544,7 +557,7 @@ def _run(
     val_datums: Sequence[tinker.Datum],
     spend: Callable[[int], None],
 ) -> None:
-    """Run every epoch; add each step's metrics to ``result``."""
+    """Run each epoch. Add the metrics of each step to ``result``."""
     step = 0
     for epoch in range(config.epochs):
         order = list(train_datums)

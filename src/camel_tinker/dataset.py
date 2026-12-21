@@ -1,21 +1,32 @@
-"""Turn recorded trajectories into training conversations.
+"""Make training conversations from recorded trajectories.
 
-:func:`build_conversations` reads the JSONL written by
-:class:`~camel_tinker.TrajectoryRecorder` and returns one :class:`Conversation`
-per agent per run, with tool calls and tool results kept in place.
+:func:`build_conversations` reads the JSONL file that
+:class:`~camel_tinker.TrajectoryRecorder` wrote. It returns one
+:class:`Conversation` for each agent in each run. The tool calls and the tool
+results stay in their positions.
 
-An agent's calls within a run normally form one growing conversation: each
-request repeats the previous one and adds to it. The conversation is the last
-request plus its response. Earlier assistant turns are matched to the recorded
-responses that produced them, which restores what CAMEL leaves out when it sends
-history back to the model (the model's reasoning) and attaches the sampled token
-ids recorded by the native transport. Assistant turns that no recorded response
-produced (for example text a caller wrote into an agent's memory) are kept as
-context but marked ``"trainable": False``. So are truncated outputs and outputs
-the native transport could not parse, unless asked otherwise. If an agent's
-history is reset, truncated or reordered within a run, its calls no longer extend
-each other; each unbroken stretch then becomes its own conversation. A call with
-``n > 1`` choices adds no final turn, because CAMEL lets the caller pick one.
+Usually, the calls of an agent in a run make one conversation that becomes
+longer. Each request contains the previous request and adds to it. The
+conversation is the last request and its response.
+
+``build_conversations`` connects each earlier assistant turn to the recorded
+response that made it. This restores the reasoning of the model. CAMEL does not
+include the reasoning when it sends the history to the model. The function also
+attaches the sampled token IDs that the native transport recorded.
+
+These rules apply:
+
+* Some assistant turns did not come from a recorded response. An example is text
+  that a caller wrote into the memory of an agent. These turns stay as context,
+  with ``"trainable": False``.
+* Truncated outputs and outputs that the native transport could not parse also
+  get ``"trainable": False``. The arguments of ``build_conversations`` can
+  change this.
+* In a run, a program can reset the history of an agent, cut it, or change its
+  sequence. Then the calls do not continue one another. Each continuous part
+  becomes one conversation.
+* A call with ``n > 1`` choices adds no last turn, because CAMEL lets the caller
+  select one choice.
 """
 
 from __future__ import annotations
@@ -55,25 +66,29 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 MessageTransform = Callable[[list[OpenAIMessage]], list[OpenAIMessage]]
-"""Edits a conversation's messages before training; receives a deep copy."""
+"""A function that changes the messages of a conversation before training. It gets a deep copy."""
 
 PathLike = str | os.PathLike[str]
 
 
 @dataclass
 class Conversation:
-    """One agent's conversation in one run, ready for training.
+    """The conversation of one agent in one run, prepared for training.
 
     Attributes:
-        run_id: The run the conversation belongs to.
-        agent_id: The agent that held it.
-        messages: OpenAI-format messages. Assistant messages may carry
-            ``"trainable"`` (``False`` excludes the turn from the loss),
-            ``"reasoning_content"``, ``"reasoning_sent"`` (``True`` if later
-            requests sent the reasoning back to the model) and
-            ``"tinker_sampled"`` (sampled token ids).
-        tools: Tool definitions the agent had, in OpenAI format.
-        metadata: Provenance: record ids, transports, models and timestamps.
+        run_id: The run of the conversation.
+        agent_id: The agent of the conversation.
+        messages: Messages in the OpenAI format. An assistant message can have
+            these keys:
+
+            * ``"trainable"``: ``False`` removes the turn from the loss.
+            * ``"reasoning_content"``: the reasoning of the turn.
+            * ``"reasoning_sent"``: ``True`` if later requests sent the
+              reasoning back to the model.
+            * ``"tinker_sampled"``: the sampled token IDs.
+        tools: The tool definitions of the agent, in the OpenAI format.
+        metadata: The source of the conversation: record IDs, transports, models,
+            and times.
     """
 
     run_id: str
@@ -83,7 +98,7 @@ class Conversation:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable dict."""
+        """Return a dict that you can write as JSON."""
         return {
             "run_id": self.run_id,
             "agent_id": self.agent_id,
@@ -94,7 +109,7 @@ class Conversation:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Conversation:
-        """Build a conversation from :meth:`to_dict` output."""
+        """Make a conversation from the output of :meth:`to_dict`."""
         return cls(
             run_id=str(data["run_id"]),
             agent_id=str(data["agent_id"]),
@@ -105,7 +120,7 @@ class Conversation:
 
     @property
     def num_trainable_turns(self) -> int:
-        """Number of assistant turns that will receive loss."""
+        """The number of assistant turns that get loss."""
         return sum(
             1
             for m in self.messages
@@ -114,10 +129,10 @@ class Conversation:
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Read JSON objects, one per line.
+    """Read JSON objects, one from each line.
 
-    An incomplete last line, as a killed writer leaves it, is skipped with a
-    warning. Invalid JSON anywhere else is an error.
+    A writer that stopped can leave an incomplete last line. The function ignores
+    this line and logs a warning. Invalid JSON at a different position is an error.
     """
     rows: list[dict[str, Any]] = []
     # utf-8-sig also reads a file that an editor saved with a byte order mark.
@@ -154,13 +169,13 @@ def load_records(paths: PathLike | Iterable[PathLike]) -> list[dict[str, Any]]:
     """Read trajectory records from one or more JSONL files.
 
     Args:
-        paths: A JSONL file written by the recorder, or several.
+        paths: One JSONL file that the recorder wrote, or more than one.
 
     Returns:
-        The records, in file order.
+        The records, in the sequence of the files.
 
     Raises:
-        ValueError: If a line other than the last is not a JSON object.
+        ValueError: If a line that is not the last line is not a JSON object.
     """
     records: list[dict[str, Any]] = []
     for path in _paths(paths):
@@ -169,10 +184,10 @@ def load_records(paths: PathLike | Iterable[PathLike]) -> list[dict[str, Any]]:
 
 
 def save_conversations(conversations: Iterable[Conversation], path: PathLike) -> None:
-    """Write conversations to a JSONL file, one per line, replacing the file.
+    """Write conversations to a JSONL file, one on each line. This replaces the file.
 
-    The file is replaced only after every conversation is written. If an error
-    occurs, a file that is already at ``path`` stays as it was.
+    The function replaces the file only after it wrote each conversation. If an
+    error occurs, a file that is at ``path`` stays as it was.
     """
     target = Path(os.path.realpath(path))
     lines = [encode_json_line(conversation.to_dict()) for conversation in conversations]
@@ -187,15 +202,15 @@ def save_conversations(conversations: Iterable[Conversation], path: PathLike) ->
 
 
 def load_conversations(path: PathLike) -> list[Conversation]:
-    """Read conversations written by :func:`save_conversations`."""
+    """Read conversations that :func:`save_conversations` wrote."""
     return [Conversation.from_dict(row) for row in _read_jsonl(Path(path))]
 
 
 def _assistant_key(message: Mapping[str, Any]) -> str:
-    """:func:`assistant_signature`, or a plain dump of content it cannot read.
+    """:func:`assistant_signature`, or a plain dump of content that it cannot read.
 
-    A turn with a content part that is not text (an image, a refusal) cannot be
-    trained. It must not stop the other conversations from being built.
+    Training cannot use a turn that has a content part that is not text (an image,
+    a refusal). But such a turn must not stop the work on the other conversations.
     """
     try:
         return assistant_signature(message)
@@ -215,7 +230,7 @@ def _message_signature(message: Mapping[str, Any]) -> tuple[Any, ...]:
 
 @dataclass(frozen=True)
 class _Output:
-    """One model output of a recorded call: a choice with its sampling details."""
+    """One model output of a recorded call: a choice with its sampling data."""
 
     message: Mapping[str, Any]
     finish_reason: str | None
@@ -223,7 +238,7 @@ class _Output:
 
 
 def _outputs(record: Mapping[str, Any]) -> list[_Output]:
-    """All choices of a recorded call; more than one only for ``n > 1``."""
+    """All choices of a recorded call. There is more than one only for ``n > 1``."""
     choices = [record, *(record.get("alternatives") or [])]
     return [
         _Output(c["response"], c.get("finish_reason"), c.get("tinker"))
@@ -233,11 +248,11 @@ def _outputs(record: Mapping[str, Any]) -> list[_Output]:
 
 
 def _extends(previous: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
-    """Whether ``record``'s request continues the conversation of ``previous``.
+    """Return ``True`` if the request of ``record`` continues the conversation of ``previous``.
 
-    The request must repeat the previous request and add to it. If the first added
-    message is an assistant message, it must be an output of the previous call.
-    An identical request is a new sample, not a continuation.
+    The request must contain the previous request and add to it. If the first added
+    message is an assistant message, it must be an output of the previous call. An
+    identical request is a new sample. It does not continue the conversation.
     """
     if (previous.get("tools") or None) != (record.get("tools") or None):
         return False
@@ -260,7 +275,7 @@ def _extends(previous: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
 
 
 def _is_malformed(output: _Output) -> bool:
-    """Whether the native transport saw a malformed output (not a truncated one)."""
+    """Return ``True`` if the native transport got a malformed output (not a truncated one)."""
     sampled = output.tinker
     if not sampled:
         return False
@@ -271,7 +286,7 @@ def _is_malformed(output: _Output) -> bool:
 
 
 def _clean_message(message: Mapping[str, Any]) -> OpenAIMessage:
-    """Keep the fields training uses, in OpenAI format. The result shares nothing."""
+    """Keep the fields that training uses, in the OpenAI format. The result is a full copy."""
     message = copy.deepcopy(dict(message))
     role = message.get("role")
     cleaned: OpenAIMessage = {"role": role, "content": message.get("content") or ""}
@@ -318,7 +333,7 @@ def _annotate(
     include_truncated: bool,
     include_malformed: bool,
 ) -> None:
-    """Attach what the record knows about how ``message`` was produced."""
+    """Attach the data of the record about how the model made ``message``."""
     if output is None:
         message[TRAINABLE_KEY] = False
         return
@@ -344,7 +359,7 @@ def _annotate(
 
 
 def _order(record: Mapping[str, Any]) -> tuple[str, int]:
-    """Sort key: the start time of the call, then the recorder's write counter."""
+    """Sort key: the start time of the call, then the write counter of the recorder."""
     seq = record.get("seq")
     return (str(record.get("timestamp") or ""), seq if isinstance(seq, int) else 0)
 
@@ -410,28 +425,33 @@ def build_conversations(
     include_truncated: bool = False,
     include_malformed: bool = False,
 ) -> list[Conversation]:
-    """Build one training conversation per agent per run from recorded calls.
+    """Make one training conversation for each agent in each run from recorded calls.
 
     Args:
-        source: JSONL path(s) written by the recorder, or already loaded records.
-            A record that occurs more than once (same ``record_id``) counts once.
-        transform: Called with a deep copy of each conversation's messages; its
-            return value replaces them. Use it to edit messages before training,
-            for example to remove text from system prompts.
-        agent_ids: Keep only these agents. A single string is one agent id.
-        run_ids: Keep only these runs. A single string is one run id.
-        include_truncated: Train on responses cut off by the token limit
-            (``finish_reason == "length"``). Off by default.
+        source: One or more JSONL paths that the recorder wrote, or a list of
+            loaded records. A record that occurs more than one time (the same
+            ``record_id``) counts one time.
+        transform: A function that gets a deep copy of the messages of each
+            conversation. Its return value replaces the messages. Use it to change
+            messages before training, for example to remove text from system
+            prompts.
+        agent_ids: Keep only these agents. One string is one agent ID.
+        run_ids: Keep only these runs. One string is one run ID.
+        include_truncated: Train on responses that the token limit stopped
+            (``finish_reason == "length"``). The default is off.
         include_malformed: Train on outputs that the native transport could not
-            parse cleanly, for example tool calls with invalid JSON. Off by default.
+            parse fully, for example tool calls with invalid JSON. The default is
+            off.
 
     Returns:
-        Conversations ordered by first appearance in the records. Conversations
-        without any trainable assistant turn are left out.
+        The conversations, in the sequence in which they first occur in the
+        records. A conversation that has no trainable assistant turn is not in the
+        result.
 
     Raises:
-        ValueError: If a line of a file other than the last is not a JSON object,
-            or if a record has a newer layout than this version reads.
+        ValueError: If a line that is not the last line of a file is not a JSON
+            object. Also if a record has a newer layout than this version can
+            read.
         TypeError: If ``transform`` does not return a list of message dicts.
 
     Example:

@@ -1,15 +1,18 @@
-"""OpenAI-client-shaped wrapper around Tinker's native sampling client.
+"""Clients with the shape of an OpenAI client that use the Tinker sampling client.
 
-:class:`TinkerChatClient` and :class:`AsyncTinkerChatClient` implement the part of
-the OpenAI client interface that CAMEL's OpenAI-compatible backend uses
-(``client.chat.completions.create``). They render the conversation with a
-tinker-cookbook renderer, sample with a :class:`tinker.SamplingClient`, and parse
-the sampled tokens, including tool calls, back into a ``ChatCompletion``.
+:class:`TinkerChatClient` and :class:`AsyncTinkerChatClient` have the part of the
+OpenAI client interface that the OpenAI-compatible backend of CAMEL uses
+(``client.chat.completions.create``). They do these steps:
 
-Each completion carries an extra ``tinker`` field with the renderer name, the base
-model, a fingerprint of the prompt and the exact sampled token ids. The trajectory
-recorder stores it so the trainer can train on exactly the tokens the model
-produced and can check that it rebuilds the prompt the model saw.
+1. They make the prompt from the conversation with a tinker-cookbook renderer.
+2. They sample with a :class:`tinker.SamplingClient`.
+3. They parse the sampled tokens, with the tool calls, into a ``ChatCompletion``.
+
+Each completion has an additional ``tinker`` field. The field contains the
+renderer name, the base model, a fingerprint of the prompt, and the sampled
+token IDs. The trajectory recorder keeps this field. Thus, the trainer can train
+on the tokens that the model wrote. The trainer can also make sure that its
+prompt is the prompt that the model saw.
 """
 
 from __future__ import annotations
@@ -40,8 +43,8 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_TOKENS = 2048
-"""Completion length used when a request sets neither ``max_tokens`` nor
-``max_completion_tokens``. Tinker bills sampled tokens, so the default is finite."""
+"""The length of a completion if a request sets no ``max_tokens`` and no
+``max_completion_tokens``. Tinker charges for sampled tokens. Thus, the default has a limit."""
 
 # Request fields that need no handling: they have no meaning for a local renderer.
 _IGNORED_FIELDS = frozenset(
@@ -58,7 +61,7 @@ _IGNORED_FIELDS = frozenset(
 
 
 class SamplingClientLike(Protocol):
-    """The subset of :class:`tinker.SamplingClient` the native transport uses."""
+    """The part of :class:`tinker.SamplingClient` that the native transport uses."""
 
     def sample(
         self,
@@ -66,7 +69,7 @@ class SamplingClientLike(Protocol):
         num_samples: int,
         sampling_params: tinker.SamplingParams,
     ) -> Any:
-        """Start sampling; return a future with ``.result()`` that is also awaitable."""
+        """Start to sample. Return a future that has ``.result()`` and is awaitable."""
         ...
 
 
@@ -79,7 +82,7 @@ class _PreparedRequest:
 
 
 class _NativeEngine:
-    """Rendering and parsing shared by the sync and async clients."""
+    """The rendering and the parsing that the two clients have in common."""
 
     def __init__(
         self,
@@ -196,7 +199,7 @@ class _NativeEngine:
         )
 
     def _parse(self, tokens: list[int]) -> tuple[dict[str, Any], ParseTermination | None, int]:
-        """Parse sampled tokens; also return the number of unparseable tool calls."""
+        """Parse sampled tokens. Also return the number of tool calls that did not parse."""
         try:
             message, termination = self.renderer.parse_response(tokens)
         except RendererError as exc:
@@ -255,7 +258,7 @@ class _NativeEngine:
 
 
 class _Unsupported:
-    """Stands in for OpenAI client sections the native transport does not offer."""
+    """Replaces the sections of the OpenAI client that the native transport does not have."""
 
     def __init__(self, path: str) -> None:
         self._path = path
@@ -271,7 +274,7 @@ class _SyncCompletions:
         self._engine = engine
 
     def create(self, **kwargs: Any) -> ChatCompletion:
-        """Render, sample and parse one chat completion (OpenAI-compatible)."""
+        """Make the prompt, sample, and parse one chat completion (OpenAI-compatible)."""
         prepared = self._engine.prepare(kwargs)
         future = self._engine.sampling_client.sample(
             prompt=prepared.prompt,
@@ -288,7 +291,7 @@ class _AsyncCompletions:
         self._engine = engine
 
     async def create(self, **kwargs: Any) -> ChatCompletion:
-        """Render, sample and parse one chat completion (OpenAI-compatible)."""
+        """Make the prompt, sample, and parse one chat completion (OpenAI-compatible)."""
         prepared = self._engine.prepare(kwargs)
         future = self._engine.sampling_client.sample(
             prompt=prepared.prompt,
@@ -335,40 +338,48 @@ class _BaseClient:
 
     @property
     def renderer(self) -> Renderer:
-        """The renderer used to build prompts and parse responses."""
+        """The renderer that makes the prompts and parses the responses."""
         return self._engine.renderer
 
     @property
     def renderer_name(self) -> str:
-        """Name of the renderer, as passed to ``tinker_cookbook.renderers.get_renderer``."""
+        """The name of the renderer, as ``tinker_cookbook.renderers.get_renderer`` takes it."""
         return self._engine.renderer_name
 
     @property
     def base_model(self) -> str:
-        """The Tinker base model whose tokenizer the renderer uses."""
+        """The Tinker base model. The renderer uses the tokenizer of this model."""
         return self._engine.base_model
 
 
 class TinkerChatClient(_BaseClient):
-    """Synchronous OpenAI-shaped client that samples with Tinker's native API.
+    """Synchronous client with the shape of an OpenAI client that samples with Tinker.
 
-    Pass it to CAMEL as ``ModelFactory.create(..., client=TinkerChatClient(...))``.
-    Supported request fields: ``messages``, ``tools``, ``tool_choice="auto"``,
-    ``n``, ``max_tokens``/``max_completion_tokens``, ``temperature``, ``top_p``,
-    ``top_k``, ``seed``, ``timeout`` (seconds) and ``stop`` (only with renderers
-    whose stop sequences are strings). Streaming, ``response_format`` and forced
-    tool choice raise :class:`NotImplementedError`. Other fields are ignored; the
-    client logs a warning one time for each field that could change the output.
+    Give it to CAMEL as ``ModelFactory.create(..., client=TinkerChatClient(...))``.
+
+    The client supports these request fields: ``messages``, ``tools``,
+    ``tool_choice="auto"``, ``n``, ``max_tokens`` or ``max_completion_tokens``,
+    ``temperature``, ``top_p``, ``top_k``, ``seed``, ``timeout`` (seconds), and
+    ``stop``. ``stop`` operates only with renderers that have strings as stop
+    sequences.
+
+    Streaming, ``response_format``, and a forced tool choice raise
+    :class:`NotImplementedError`. The client ignores the other fields. For each
+    ignored field that can change the output, it logs a warning one time.
 
     Args:
-        sampling_client: A Tinker sampling client for a base model or checkpoint.
-        renderer: The renderer for the base model; must be the one used in training.
-        model_name: Name reported in completions (base model or ``tinker://`` path).
-        base_model: Base model whose tokenizer the renderer uses.
-        renderer_name: The renderer's registry name, recorded with each completion.
-        default_max_tokens: Completion length when a request does not set one.
-        timeout: Seconds to wait for a response when a request sets no ``timeout``.
-            ``None`` waits as long as the Tinker SDK does.
+        sampling_client: A Tinker sampling client for a base model or a checkpoint.
+        renderer: The renderer for the base model. It must be the renderer that
+            training uses.
+        model_name: The name that the completions give: the base model or a
+            ``tinker://`` path.
+        base_model: The base model. The renderer uses the tokenizer of this model.
+        renderer_name: The registry name of the renderer. Each completion records
+            it.
+        default_max_tokens: The length of a completion if a request sets none.
+        timeout: The time in seconds to wait for a response if a request sets no
+            ``timeout``. With ``None``, the client waits as long as the Tinker SDK
+            waits.
 
     Raises:
         ValueError: If ``default_max_tokens`` or ``timeout`` is not positive.
@@ -398,10 +409,10 @@ class TinkerChatClient(_BaseClient):
 
 
 class AsyncTinkerChatClient(_BaseClient):
-    """Asynchronous counterpart of :class:`TinkerChatClient` (``AsyncOpenAI``-shaped).
+    """Asynchronous version of :class:`TinkerChatClient`, with the shape of ``AsyncOpenAI``.
 
-    Pass it to CAMEL as ``async_client=``; CAMEL uses it for ``ChatAgent.astep``.
-    Takes the same arguments as :class:`TinkerChatClient`.
+    Give it to CAMEL as ``async_client=``. CAMEL uses it for ``ChatAgent.astep``.
+    It takes the same arguments as :class:`TinkerChatClient`.
     """
 
     def __init__(

@@ -1,4 +1,4 @@
-"""Create a CAMEL model backend for a Tinker base model or checkpoint."""
+"""Make a CAMEL model backend for a Tinker base model or a Tinker checkpoint."""
 
 from __future__ import annotations
 
@@ -31,34 +31,38 @@ Transport = Literal["native", "openai"]
 """How the backend reaches Tinker: the native SDK or the OpenAI-compatible endpoint."""
 
 API_KEY_ENV = "TINKER_API_KEY"
-"""Environment variable holding the Tinker API key.
+"""The environment variable that contains the Tinker API key.
 
-camel-tinker reads the key from this variable only, and only for the OpenAI
-transport. For the native transport and for training, the Tinker SDK finds the key
-itself: in this variable, or else in the credentials that its own login stored."""
+camel-tinker reads the key only from this variable, and only for the OpenAI
+transport. For the native transport and for training, the Tinker SDK reads the
+key. The SDK uses this variable. If the variable is not set, the SDK uses the
+credentials that its login stored."""
 
 DEFAULT_OPENAI_BASE_URL = "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1"
-"""Tinker's OpenAI-compatible endpoint (beta), as documented on 2026-12-18."""
+"""The Tinker OpenAI-compatible endpoint (beta), from the Tinker documentation of 2026-12-18."""
 
 OPENAI_BASE_URL_ENV = "TINKER_OPENAI_BASE_URL"
-"""Environment variable that overrides :data:`DEFAULT_OPENAI_BASE_URL`."""
+"""The environment variable that replaces :data:`DEFAULT_OPENAI_BASE_URL`."""
 
 
 def is_checkpoint_path(model: str) -> bool:
-    """Return whether ``model`` is a Tinker checkpoint path (``tinker://...``)."""
+    """Return ``True`` if ``model`` is a Tinker checkpoint path (``tinker://...``)."""
     return model.startswith("tinker://")
 
 
 class TokenizerTokenCounter(BaseTokenCounter):
-    """CAMEL token counter that uses the model's own tokenizer.
+    """CAMEL token counter that uses the tokenizer of the model.
 
-    CAMEL uses the counter to keep an agent's context within its token limit.
-    Message counts are approximate: the text of each message and its tool calls
-    is tokenized, plus a fixed overhead per message for the chat template.
+    CAMEL uses the counter to keep the context of an agent below its token limit.
+    The message counts are approximate. The counter counts the tokens of the text
+    and of the tool calls of each message. Then it adds a fixed number of tokens
+    for each message, for the chat template.
 
     Args:
-        tokenizer: A Hugging Face-style tokenizer with ``encode`` and ``decode``.
-        per_message_overhead: Tokens added per message for template markers.
+        tokenizer: A tokenizer of the Hugging Face type, with ``encode`` and
+            ``decode``.
+        per_message_overhead: The number of tokens that the counter adds for each
+            message, for the template markers.
     """
 
     def __init__(self, tokenizer: Any, per_message_overhead: int = 4) -> None:
@@ -66,7 +70,7 @@ class TokenizerTokenCounter(BaseTokenCounter):
         self._overhead = per_message_overhead
 
     def count_tokens_from_messages(self, messages: Sequence[Mapping[str, Any]]) -> int:
-        """Count tokens in OpenAI-format messages."""
+        """Count the tokens in messages that have the OpenAI format."""
         total = 0
         for message in messages:
             total += self._overhead
@@ -84,11 +88,11 @@ class TokenizerTokenCounter(BaseTokenCounter):
         return total
 
     def encode(self, text: str) -> list[int]:
-        """Tokenize ``text`` without special tokens."""
+        """Change ``text`` into token IDs, without special tokens."""
         return list(self._tokenizer.encode(text, add_special_tokens=False))
 
     def decode(self, token_ids: list[int]) -> str:
-        """Turn token ids back into text."""
+        """Change token IDs into text."""
         return str(self._tokenizer.decode(token_ids))
 
 
@@ -110,63 +114,70 @@ def create_tinker_model(
     renderer: Renderer | None = None,
     default_max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> BaseModelBackend:
-    """Return a CAMEL model backend that runs on a Tinker model.
+    """Return a CAMEL model backend that uses a Tinker model.
 
-    The backend is CAMEL's OpenAI-compatible model with a client for one of two
+    The backend is the OpenAI-compatible model of CAMEL. Its client uses one of two
     transports:
 
-    * ``"native"`` (default): samples with the Tinker SDK's ``SamplingClient`` and
-      renders messages with the tinker-cookbook renderer for the base model, the
-      same renderer :func:`camel_tinker.train` uses. Tool calls are parsed by the
-      renderer. Records include the sampled token ids, so training uses exactly
-      what the model produced.
-    * ``"openai"``: CAMEL talks to Tinker's OpenAI-compatible endpoint (beta).
-      Tinker applies the chat template server-side, and training re-renders text,
-      so it can drift from what the model saw.
+    * ``"native"`` (default): The client samples with the ``SamplingClient`` of the
+      Tinker SDK. It makes the prompt with the tinker-cookbook renderer for the base
+      model. :func:`camel_tinker.train` uses the same renderer. The renderer parses
+      the tool calls. The records contain the sampled token IDs. Thus, training uses
+      the tokens that the model wrote.
+    * ``"openai"``: The client connects to the Tinker OpenAI-compatible endpoint
+      (beta). The Tinker server applies the chat template, and training renders the
+      text again. Thus, the training data can be different from the data that the
+      model saw.
 
-    Set the API key in the ``TINKER_API_KEY`` environment variable. The OpenAI
-    transport needs it there. The native transport leaves the key to the Tinker
-    SDK, which reads the same variable and otherwise uses the credentials its own
-    login stored. camel-tinker never writes the key to a file or a log.
+    Put the API key in the ``TINKER_API_KEY`` environment variable. The OpenAI
+    transport reads the key from this variable. For the native transport, the
+    Tinker SDK reads the key. The SDK uses the same variable. If the variable is
+    not set, the SDK uses the credentials that its login stored. camel-tinker does
+    not write the key to a file or to a log.
 
     Args:
-        model: A base model name (``"Qwen/Qwen3.5-4B"``) or a sampler checkpoint path
-            (``"tinker://<run>/sampler_weights/<name>"``).
+        model: A base model name (``"Qwen/Qwen3.5-4B"``) or a sampler checkpoint
+            path (``"tinker://<run>/sampler_weights/<name>"``).
         transport: ``"native"`` or ``"openai"``.
-        base_model: Base model of a checkpoint. Native transport: looked up from
-            Tinker when omitted. Not needed for a base model name. The OpenAI
-            transport ignores it.
-        renderer_name: Renderer to use (native transport). Defaults to the one
-            tinker-cookbook recommends for the base model; must match training.
-            The OpenAI transport ignores it: Tinker applies the chat template.
-        model_config_dict: Request defaults passed to every call, for example
+        base_model: The base model of a checkpoint. If you do not give it, the
+            native transport gets it from Tinker. A base model name does not need
+            it. The OpenAI transport ignores it.
+        renderer_name: The renderer for the native transport. The default is the
+            renderer that tinker-cookbook recommends for the base model. Use the
+            same renderer for training. The OpenAI transport ignores it, because
+            the Tinker server applies the chat template.
+        model_config_dict: Default values for each request, for example
             ``{"temperature": 0.7, "max_tokens": 1024}``.
-        recorder: If given, every request and response is recorded.
-        agent_id: Fixed agent id for recorded calls through this backend.
-        token_counter: CAMEL token counter. Native default: the model's tokenizer.
-            OpenAI default: CAMEL's (tiktoken-based) counter.
-        timeout: Seconds to wait for one response. OpenAI transport: defaults to
-            the ``MODEL_TIMEOUT`` environment variable (CAMEL's convention), else
-            180. Native transport: no limit of its own when omitted.
-        max_retries: Retries for failed requests (OpenAI transport). The native
-            transport uses the retries of the Tinker SDK.
-        base_url: OpenAI-compatible endpoint. Defaults to ``TINKER_OPENAI_BASE_URL``
-            or :data:`DEFAULT_OPENAI_BASE_URL`.
-        service_client: Tinker service client to reuse (native transport).
-        sampling_client: Sampling client to reuse instead of creating one
-            (native transport). Share one across backends to avoid reloading.
-        renderer: Renderer to use instead of loading one (native transport);
-            requires ``renderer_name`` and ``base_model``.
-        default_max_tokens: Completion length when a request sets none (native
-            transport). The OpenAI transport ignores it.
+        recorder: If you give a recorder, it records each request and each
+            response.
+        agent_id: A fixed agent ID for the recorded calls of this backend.
+        token_counter: A CAMEL token counter. The default for the native transport
+            uses the tokenizer of the model. The default for the OpenAI transport
+            is the tiktoken counter of CAMEL.
+        timeout: The time in seconds to wait for one response. For the OpenAI
+            transport, the default is the ``MODEL_TIMEOUT`` environment variable
+            (a CAMEL convention), or 180. The native transport has no limit of its
+            own if you do not give one.
+        max_retries: The number of retries for failed requests (OpenAI transport).
+            The native transport uses the retries of the Tinker SDK.
+        base_url: The OpenAI-compatible endpoint. The default is
+            ``TINKER_OPENAI_BASE_URL`` or :data:`DEFAULT_OPENAI_BASE_URL`.
+        service_client: A Tinker service client to use (native transport).
+        sampling_client: A sampling client to use, so that the backend does not
+            make one (native transport). To load a model only one time, give the
+            same client to each backend.
+        renderer: A renderer to use, so that the backend does not load one (native
+            transport). It needs ``renderer_name`` and ``base_model``.
+        default_max_tokens: The length of a completion if a request sets none
+            (native transport). The OpenAI transport ignores it.
 
     Returns:
-        A CAMEL ``BaseModelBackend`` usable as ``ChatAgent(model=...)``.
+        A CAMEL ``BaseModelBackend`` that you can use as ``ChatAgent(model=...)``.
 
     Raises:
-        ValueError: On arguments that do not fit the transport, or a
-            ``timeout`` or ``default_max_tokens`` that is not positive.
-        RuntimeError: If the OpenAI transport is used without ``TINKER_API_KEY``.
+        ValueError: If an argument does not apply to the transport, or if
+            ``timeout`` or ``default_max_tokens`` is not positive.
+        RuntimeError: If the OpenAI transport has no ``TINKER_API_KEY``.
     """
     config = dict(model_config_dict or {})
     client: Any
