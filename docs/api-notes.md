@@ -15,7 +15,6 @@ labels:
 - **Assumption: incorrect.** The source code does not agree. The item gives
   the correct data.
 - **Verified on the live service.** The live tests of 2026-12-21 showed it.
-- **Not verified.** A test needs a Tinker API key. We did not do this test.
 
 ## Versions
 
@@ -171,7 +170,7 @@ Files:
   - It returns a future of a `SamplingClient`.
   - `SamplingClient.get_base_model()` gives the base model of a checkpoint.
 - **`forward_backward`, `forward`, and `optim_step`.** **Assumption:
-  correct.**
+  correct.** **Verified on the live service.**
   - `forward_backward(data, loss_fn, loss_fn_config=None)` and `forward(...)`
     return `APIFuture[ForwardBackwardOutput]`.
   - `loss_fn_outputs[i]["logprobs"]` contains the log-probability of each
@@ -203,9 +202,10 @@ Files:
     `.result(timeout=None)` and `__await__`.
   - The SDK marks `sample_async` as deprecated. Use
     `await sampling_client.sample(...)`.
-  - **Verified on the live service.** The synchronous call works with
-    `top_k` and with a time limit. Each complete response ended with the stop
-    token of the renderer. The asynchronous call is not verified.
+  - **Verified on the live service.** The synchronous call and the
+    asynchronous call work, also with a time limit. `top_k` and
+    `num_samples=2` work. Each complete response ended with the stop token of
+    the renderer.
 - **`SamplingParams`.**
   - Fields: `max_tokens=None`, `seed=None`, `stop=None`, `temperature=1`,
     `top_k=-1`, `top_p=1`.
@@ -234,8 +234,10 @@ Files:
 - **Model name.** **Verified on the live service.** The value of `model` is a
   sampler checkpoint path. `GET /models` lists a maximum of 20 of your models
   that have a sampler checkpoint.
-- **Base model names as `model`.** **Not verified.** The documentation does
-  not say if the endpoint accepts them.
+- **Base model names as `model`.** **Verified on the live service.** The
+  documentation does not say if the endpoint accepts them. On 2026-12-21, the
+  endpoint accepted `Qwen/Qwen3.5-4B`. Tinker can change this, because the
+  documentation does not promise it.
 - **Routes.** **Assumption: correct.** The endpoint has
   `POST /chat/completions`, `POST /completions`, and `GET /models`.
 - **Tool calls in the documentation.** **Assumption: incorrect.** The
@@ -253,6 +255,11 @@ Files:
     `reasoning_content` field.
   - A CAMEL agent on the `"openai"` transport completed a step with a tool:
     one response with a tool call, then one response with the answer.
+- **A response that stops at `max_tokens`.** **Verified on the live service.**
+  For a response that stopped in the reasoning, the endpoint returned
+  `content: null` and put the text in `reasoning_content`. The native transport
+  puts this text in `content`, because the tinker-cookbook renderer does not
+  parse a response that has no stop token.
 - **Chat template.** The documentation does not identify the chat template of
   the server. The tinker-cookbook Qwen3 renderer says that it agrees with the
   Hugging Face template. Other sources say that the endpoint uses that
@@ -401,48 +408,64 @@ The effect:
 
 ## Live test results (2026-12-21)
 
-We ran `tests/test_live.py` one time with `Qwen/Qwen3.5-4B`, on Python 3.12
-with the versions in the [Versions](#versions) table. The four tests passed in
-106 seconds.
+We ran `tests/test_live.py` with `Qwen/Qwen3.5-4B`, on Python 3.12 with the
+versions in the [Versions](#versions) table. The eight tests passed in 148
+seconds.
 
-The run sampled 10 responses and trained one step:
+The run made 14 sampling requests and one training run:
 
-- Sampling: approximately 3,200 prompt tokens and 900 response tokens.
-- Training: 1,707 tokens, of which 310 had loss. The LoRA rank was 4.
+- Sampling: approximately 3,900 prompt tokens and 1,100 response tokens.
+- Training: 3,412 tokens. This is two epochs of 853 training tokens and 853
+  validation tokens. The LoRA rank was 4.
+
+An earlier run on the same day had four tests. It passed too, with one
+training step of 1,707 tokens.
 
 What the run showed:
 
 - **The training prompts were the prompts that Tinker sampled from.** The plan
   reported `num_exact_examples` equal to the number of examples and
-  `num_prompt_mismatches` equal to 0. This was true for 2 of 2 examples in one
-  test and for 4 of 4 examples in the training run.
-- **The stop token.** The 6 recorded responses of the native transport ended
-  with the stop token. The renderer reported `stop_sequence` for each of them.
+  `num_prompt_mismatches` equal to 0. This was true for each of the three
+  native runs: 2 of 2 examples, 2 of 2 examples, and 4 of 4 examples.
+- **The stop token.** Each recorded response of the native transport that the
+  token limit did not stop ended with the stop token. The renderer reported
+  `stop_sequence` for each of them.
 - **Tool calls on the native transport.** The model wrote the tool call in the
   XML format of Qwen3.5. The renderer parsed it, and CAMEL ran the tool.
-- **`top_k` and `timeout`.** The SDK accepted `top_k=50` and a time limit of
-  300 seconds.
-- **Training.** `train` made a LoRA training client, ran one step, and saved a
-  sampler checkpoint with a lifetime of 3600 seconds.
+- **The asynchronous client.** `ChatAgent.astep` completed a step with a tool.
+  The records had the agent ID of the tag.
+- **`top_k`, `timeout`, and `n`.** The SDK accepted `top_k=50` and a time limit
+  of 300 seconds. A request with `n=2` gave two choices. The record had the
+  sampled tokens of the two choices.
+- **Training.** `train` made a LoRA training client and ran four steps in two
+  epochs.
+  - The learning rate decreased linearly from `1e-5` to `2.5e-6`.
+  - Each epoch ended with a validation pass (`forward`).
+  - `tokens_used` was equal to `plan.planned_tokens`.
+  - `train` saved a sampler checkpoint with a lifetime of 3600 seconds.
 - **The checkpoint.** `create_tinker_model` loaded the checkpoint path on the
   native transport and on the `"openai"` transport. The two transports sampled
   from it.
-- **Tool calls on the `"openai"` transport.** See
+- **The `"openai"` transport.** See
   [Tinker OpenAI-compatible endpoint](#tinker-openai-compatible-endpoint-beta).
-- **A response that stops at `max_tokens`.** One response stopped in the
-  reasoning. The renderer did not parse it, and the full text was in
-  `content`. `finish_reason` was `"length"`.
+  - The endpoint returned tool calls, and a CAMEL agent completed a step with a
+    tool.
+  - `build_conversations` and a dry run of `train` made one example for each
+    recorded response. The plan had no exact example, because the endpoint
+    returns no token IDs.
+  - The endpoint accepted a base model name.
+  - The endpoint counted 331 and 388 prompt tokens for the two requests of the
+    step. The renderer gives 322 and 379 for the same requests. See
+    [Tool declaration difference](#tool-declaration-difference).
+- **A response that stops at `max_tokens`.** The two choices of the request
+  with `n=2` stopped in the reasoning, at 48 tokens. The renderer did not parse
+  them, and the full text was in `content`. `finish_reason` was `"length"`.
 
 What the live tests do not operate:
 
 - Models other than `Qwen/Qwen3.5-4B`.
-- The asynchronous client.
-- The validation pass of `train` (`forward`), and a run with more than one
-  step.
-- `build_conversations` and `train` on records from the `"openai"` transport.
-  The offline tests operate these functions with a fake client.
-- A request with `n > 1`.
-- A base model name as `model` on the OpenAI-compatible endpoint.
+- A training run on records from the `"openai"` transport. The live tests do
+  only the dry run for these records.
 - The stored credentials of the SDK.
 
 ## Other references

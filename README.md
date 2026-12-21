@@ -164,7 +164,7 @@ The script samples from Tinker in the two modes. Sampling costs money.
 | Tool calls | The renderer parses the model text. | The endpoint returns `tool_calls`. |
 | Sampled token IDs in the records | Yes | No. The endpoint returns only text. |
 | Training data | Exact: the inference prompt, then the sampled tokens. | Rendered again from text. It can be different from inference. See [Limitations](#limitations). |
-| Value of `model` | Base model name or checkpoint path | Checkpoint path. Base model names are not documented. |
+| Value of `model` | Base model name or checkpoint path | Checkpoint path. In the live tests, the endpoint also accepted a base model name. The Tinker documentation does not describe this. |
 | Streaming, `response_format`, forced `tool_choice` | Not supported. They raise an error. | Supported if the endpoint supports them. |
 | Downloads | The model tokenizer, from Hugging Face | A tiktoken encoding for the default CAMEL token counter. To prevent this download, set `token_counter=`. |
 
@@ -469,11 +469,12 @@ TINKER_BASE_MODEL=Qwen/Qwen3.5-4B pytest tests/test_live.py --run-live -s
 ```
 
 One run samples a small number of short responses. It trains one LoRA adapter
-of rank 4 with a maximum of 20,000 training tokens. The checkpoint expires
-after one hour.
+of rank 4 for two epochs, with a maximum of 20,000 training tokens. The
+checkpoint expires after one hour.
 
-On 2026-12-21, the four live tests passed with `Qwen/Qwen3.5-4B`. That run
-sampled 10 responses and trained on 1,707 tokens. It took less than two
+On 2026-12-21, the eight live tests passed with `Qwen/Qwen3.5-4B`. That run
+made 14 sampling requests, with approximately 3,900 prompt tokens and 1,100
+response tokens. It used 3,412 training tokens. It took less than three
 minutes.
 
 The test configuration removes the value of `TINKER_API_KEY` from the test

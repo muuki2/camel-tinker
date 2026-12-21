@@ -79,9 +79,11 @@ This is the first version, 0.1.0.
   this limit.
 - `train` always starts from the base model. It cannot continue from a
   checkpoint.
-- The live tests ran with one model only. They do not operate the asynchronous
-  client, the validation pass of `train`, or training on records from the
-  `"openai"` transport. See "Live test results" in `docs/api-notes.md`.
+- The live tests ran with one model only, `Qwen/Qwen3.5-4B`. See "Live test
+  results" in `docs/api-notes.md`.
+- The two transports do not declare a tool in the same form. Thus, the prompt
+  of the `"openai"` transport is not the prompt that training makes. See "Tool
+  declaration difference" in `docs/api-notes.md`.
 - camel-ai 0.2.90 changes the order of the history after a step with two or
   more tool rounds. `build_conversations` then makes two conversations for that
   agent. The training data stays the same as the data that the model saw.
