@@ -148,6 +148,21 @@ def test_malformed_tool_calls_become_text_not_tool_calls(text: str) -> None:
     assert completion.model_dump()["tinker"]["choices"][0]["unparsed_tool_calls"] == 1
 
 
+def test_two_tool_calls_in_one_response() -> None:
+    text = (
+        '<tool_call>\n{"name": "add", "arguments": {"a": 1, "b": 1}}\n</tool_call>\n'
+        '<tool_call>\n{"name": "add", "arguments": {"a": 2, "b": 3}}\n</tool_call><|im_end|>'
+    )
+    client, _ = make_client([text], renderer_name="qwen3_instruct")
+    completion = client.chat.completions.create(messages=MESSAGES, tools=[ADD_TOOL])
+    (choice,) = completion.choices
+    calls = choice.message.tool_calls or []
+    assert [json.loads(c.function.arguments) for c in calls] == [{"a": 1, "b": 1}, {"a": 2, "b": 3}]
+    assert choice.finish_reason == "tool_calls"
+    # CAMEL connects each tool result to its call with the ID.
+    assert len({c.id for c in calls}) == 2
+
+
 def test_valid_and_invalid_calls_in_one_response() -> None:
     text = (
         '<tool_call>\n{"name": "add", "arguments": {"a": 1, "b": 1}}\n</tool_call>\n'
