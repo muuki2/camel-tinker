@@ -7,8 +7,31 @@ Live tests call the real Tinker API and cost money. They run only when both
 from __future__ import annotations
 
 import os
+from collections.abc import Generator
 
 import pytest
+
+HIDDEN_KEY = "<TINKER_API_KEY>"
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    """Remove the API key from the report of a test.
+
+    For a failed test, pytest prints the arguments of the function that raised.
+    In the Tinker SDK, one of these arguments is the API key.
+    """
+    report = yield
+    key = os.environ.get("TINKER_API_KEY", "")
+    if len(key) >= 8:
+        if report.longrepr is not None and key in str(report.longrepr):
+            report.longrepr = str(report.longrepr).replace(key, HIDDEN_KEY)
+        report.sections = [
+            (name, content.replace(key, HIDDEN_KEY)) for name, content in report.sections
+        ]
+    return report
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
