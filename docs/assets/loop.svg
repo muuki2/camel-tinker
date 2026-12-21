@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 890 236" width="890" height="236" role="img" aria-labelledby="title desc">
+  <title id="title">The camel-tinker loop</title>
+  <desc id="desc">Four steps in a loop: run the agents on a Tinker model, record each model call, make a dataset, and train a LoRA adapter. The agents then use the new checkpoint.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#8b949e"/>
+    </marker>
+    <style>
+      .card { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
+      .dot { fill: #0969da; }
+      .num { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #ffffff; text-anchor: middle; }
+      .title { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
+      .text { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #59636e; }
+      .chip { fill: #f6f8fa; stroke: #d0d7de; stroke-width: 1; }
+      .code { font: 500 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1f2328; text-anchor: middle; }
+      .line { fill: none; stroke: #8b949e; stroke-width: 1.6; }
+      .label { font: 500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; text-anchor: middle; }
+    </style>
+  </defs>
+
+  <!-- 1 Run -->
+  <rect class="card" x="20" y="16" width="190" height="132" rx="10"/>
+  <circle class="dot" cx="44" cy="42" r="11"/>
+  <text class="num" x="44" y="46.5">1</text>
+  <text class="title" x="64" y="47.5">Run</text>
+  <text class="text" x="36" y="76">Your agents use a Tinker</text>
+  <text class="text" x="36" y="94">model or checkpoint.</text>
+  <rect class="chip" x="36" y="110" width="158" height="24" rx="6"/>
+  <text class="code" x="115" y="126.5">create_tinker_model</text>
+
+  <!-- 2 Record -->
+  <rect class="card" x="240" y="16" width="190" height="132" rx="10"/>
+  <circle class="dot" cx="264" cy="42" r="11"/>
+  <text class="num" x="264" y="46.5">2</text>
+  <text class="title" x="284" y="47.5">Record</text>
+  <text class="text" x="256" y="76">Each model call goes</text>
+  <text class="text" x="256" y="94">to a JSONL file.</text>
+  <rect class="chip" x="256" y="110" width="158" height="24" rx="6"/>
+  <text class="code" x="335" y="126.5">TrajectoryRecorder</text>
+
+  <!-- 3 Make a dataset -->
+  <rect class="card" x="460" y="16" width="190" height="132" rx="10"/>
+  <circle class="dot" cx="484" cy="42" r="11"/>
+  <text class="num" x="484" y="46.5">3</text>
+  <text class="title" x="504" y="47.5">Make a dataset</text>
+  <text class="text" x="476" y="76">One conversation for</text>
+  <text class="text" x="476" y="94">each agent in each run.</text>
+  <rect class="chip" x="476" y="110" width="158" height="24" rx="6"/>
+  <text class="code" x="555" y="126.5">build_conversations</text>
+
+  <!-- 4 Train -->
+  <rect class="card" x="680" y="16" width="190" height="132" rx="10"/>
+  <circle class="dot" cx="704" cy="42" r="11"/>
+  <text class="num" x="704" y="46.5">4</text>
+  <text class="title" x="724" y="47.5">Train</text>
+  <text class="text" x="696" y="76">Tinker trains a LoRA</text>
+  <text class="text" x="696" y="94">adapter on the dataset.</text>
+  <rect class="chip" x="696" y="110" width="158" height="24" rx="6"/>
+  <text class="code" x="775" y="126.5">train</text>
+
+  <!-- Arrows between the steps -->
+  <path class="line" d="M 212 82 H 236" marker-end="url(#arrow)"/>
+  <path class="line" d="M 432 82 H 456" marker-end="url(#arrow)"/>
+  <path class="line" d="M 652 82 H 676" marker-end="url(#arrow)"/>
+
+  <!-- The loop: the new checkpoint goes back to step 1 -->
+  <path class="line" d="M 775 150 V 196 Q 775 206 765 206 H 125 Q 115 206 115 196 V 153" marker-end="url(#arrow)"/>
+  <text class="label" x="445" y="198">The agents use the new checkpoint (tinker://…)</text>
+</svg>

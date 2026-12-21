@@ -53,10 +53,11 @@ These rules apply to all changes:
 
 ## Documentation style
 
-The documents use simplified technical English:
+The documents and the docstrings use simplified technical English:
 
 - Write short sentences in the active voice.
 - Give one instruction in each sentence.
-- Use one word for one meaning. The README has a list of terms.
+- Use one word for one meaning. The
+  [documentation index](docs/README.md#terms) has a list of terms.
 - Put a condition before its instruction.
 - Use a list for three or more items.

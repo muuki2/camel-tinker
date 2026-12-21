@@ -214,7 +214,8 @@ Files:
   - `RestClient().get_server_capabilities().result().supported_models` gives
     each model with `sampleable`, `trainable`, and `max_context_length`.
   - `Qwen/Qwen3-8B` was trainable but not sampleable. No other Qwen3 model was
-    in the list. Thus, no model with the `qwen3` renderer can be sampled.
+    in the list. Thus, Tinker does not sample from a model with the `qwen3`
+    renderer.
   - A request to sample from such a model fails with HTTP status 400 and the
     message `Sampling is not supported for <model>`.
   - An error message from Tinker can contain the name of your organization.
@@ -551,8 +552,8 @@ We also ran `examples/minimal_loop.py --train` with `Qwen/Qwen4-35B-A3B`:
 
 What the live tests do not operate:
 
-- Models other than these two. No model with the `qwen3` renderer can be
-  sampled on Tinker now.
+- Models other than these two. Tinker does not sample from a model with the
+  `qwen3` renderer now.
 - A training run on records from the `"openai"` transport. The live tests do
   only the dry run for these records.
 - The stored credentials of the SDK.
