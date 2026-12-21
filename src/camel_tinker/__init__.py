@@ -1,12 +1,16 @@
-"""Bridge between CAMEL-AI agents and Tinker LoRA fine-tuning.
+"""Connect CAMEL-AI agents to Tinker LoRA training.
 
-* :func:`create_tinker_model` returns a CAMEL model backend for a Tinker base model
-  or checkpoint, over the native SDK or Tinker's OpenAI-compatible endpoint.
-* :class:`TrajectoryRecorder` records every request and response to JSONL.
-* :func:`build_conversations` turns recordings into one conversation per agent
-  per run.
-* :func:`train` fine-tunes a LoRA adapter on Tinker and returns the new sampler
-  checkpoint path.
+The package has these main parts:
+
+* :func:`create_tinker_model` gives a CAMEL model backend for a Tinker base model
+  or a Tinker checkpoint. The backend uses the Tinker SDK or the Tinker
+  OpenAI-compatible endpoint.
+* :class:`TrajectoryRecorder` writes each request and each response to a JSONL
+  file.
+* :func:`build_conversations` makes one conversation for each agent in each run
+  from the records.
+* :func:`train` trains a LoRA adapter on Tinker and gives the path of the new
+  sampler checkpoint.
 """
 
 from .backend import Transport, create_tinker_model
@@ -21,7 +25,7 @@ from .dataset import (
 from .recorder import TrajectoryRecorder
 from .trainer import TokenBudgetExceeded, TrainConfig, TrainingPlan, TrainResult, train
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "Conversation",

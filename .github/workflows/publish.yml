@@ -1,0 +1,83 @@
+name: Publish to PyPI
+
+# Uploads one released version to PyPI with trusted publishing: no token is stored.
+# The "pypi" environment needs the approval of a maintainer for each upload.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload, for example v0.2.1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build and check the files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find the tag
+        id: tag
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          case "$TAG" in
+            v[0-9]*) echo "name=$TAG" >> "$GITHUB_OUTPUT" ;;
+            *) echo "The tag must start with v and a digit, got: $TAG"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.name }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Make sure that the version is the tag
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          version="${TAG#v}"
+          ls dist
+          test -f "dist/camel_tinker-${version}-py3-none-any.whl"
+          test -f "dist/camel_tinker-${version}.tar.gz"
+
+      - name: Install the wheel and import it
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install dist/*.whl
+          python -c "import camel_tinker; from camel.agents import ChatAgent; print(camel_tinker.__version__)"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: upload to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/camel-tinker/
+    permissions:
+      id-token: write # Trusted publishing: PyPI accepts the identity of this job.
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

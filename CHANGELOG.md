@@ -6,6 +6,28 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
+This version changes the documentation and the packaging. The code is the
+code of version 0.2.0.
+
+### Added
+
+- camel-tinker is on PyPI. To install it, use `pip install camel-tinker`.
+- A workflow that uploads each release to PyPI with trusted publishing. Each
+  upload needs the approval of a maintainer.
+- Guides in `docs/`: transports, recording, datasets, training, limitations,
+  and development. `docs/README.md` is the index.
+
+### Changed
+
+- The README is a short first page: the purpose, a diagram of the loop, the
+  installation, a quickstart, the features, and the tested models. The details
+  moved to the guides in `docs/` without a change of their content.
+- The docstrings use simplified technical English, as the other documents do.
+  The code did not change.
+- An offline test examines a response that has two tool calls.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
@@ -42,7 +64,7 @@ changes:
 - The live tests ran with two models, `Qwen/Qwen3.5-4B` and
   `Qwen/Qwen4-35B-A3B`.
 - For `Qwen/Qwen4-35B-A3B`, the two transports declare a tool in the same form.
-  The difference is known for `Qwen/Qwen3.5-4B`.
+  `Qwen/Qwen3.5-4B` has this difference.
 
 ## [0.1.0] - 2026-12-21
 
@@ -77,8 +99,8 @@ This is the first version.
   - It records text that UTF-8 cannot contain, for example a lone surrogate.
   - If it cannot record a failed call, it raises the error of the call, not
     the error of the write.
-  - It refuses an asynchronous client in a synchronous wrapper before the
-    model is called.
+  - It refuses an asynchronous client in a synchronous wrapper before it
+    calls the model.
 - `build_conversations`. It makes one training conversation for each agent in
   each run.
   - It keeps tool calls and tool results.
@@ -134,6 +156,7 @@ This is the first version.
   `"openai"` transport again, so this newline affects that data. The native
   transport is not affected.
 
-[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/muuki2/camel-tinker/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/muuki2/camel-tinker/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/muuki2/camel-tinker/releases/tag/v0.1.0
