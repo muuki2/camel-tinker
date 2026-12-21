@@ -130,7 +130,7 @@ def create_tinker_model(
     login stored. camel-tinker never writes the key to a file or a log.
 
     Args:
-        model: A base model name (``"Qwen/Qwen3-8B"``) or a sampler checkpoint path
+        model: A base model name (``"Qwen/Qwen3.5-4B"``) or a sampler checkpoint path
             (``"tinker://<run>/sampler_weights/<name>"``).
         transport: ``"native"`` or ``"openai"``.
         base_model: Base model of a checkpoint. Native transport: looked up from

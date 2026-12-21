@@ -77,6 +77,14 @@ SCRIPTS = {
         XML_CALL_2,
         "Now it is 15.<|im_end|>",
     ],
+    # The renderer that tinker-cookbook recommends for Qwen/Qwen3.8-27B. The Qwen4
+    # renderer is not here: it needs its own tokenizer, which is a download.
+    "qwen3_8_xhigh_reasoning": [
+        f"I should call add.\n</think>\n\n{XML_CALL}",
+        "The tool returned 5.\n</think>\n\nThe answer is 5.<|im_end|>",
+        f"Add 10 to 5.\n</think>\n\n{XML_CALL_2}",
+        "The tool returned 15.\n</think>\n\nNow it is 15.<|im_end|>",
+    ],
 }
 
 
@@ -131,7 +139,13 @@ def test_training_examples_equal_inference_prompts_plus_sampled_tokens(
 
 @pytest.mark.parametrize(
     "renderer_name",
-    ["qwen3_disable_thinking", "qwen3_instruct", "qwen3_5", "qwen3_5_disable_thinking"],
+    [
+        "qwen3_disable_thinking",
+        "qwen3_instruct",
+        "qwen3_5",
+        "qwen3_5_disable_thinking",
+        "qwen3_8_xhigh_reasoning",
+    ],
 )
 def test_rerendering_from_text_matches_too_for_renderers_without_known_drift(
     renderer_name: str, tmp_path: Path

@@ -91,7 +91,7 @@ def resolve_renderer_name(base_model: str, renderer_name: str | None = None) -> 
     """Return the renderer name to use for ``base_model``.
 
     Args:
-        base_model: Tinker base model name, for example ``"Qwen/Qwen3-8B"``.
+        base_model: Tinker base model name, for example ``"Qwen/Qwen3.5-4B"``.
         renderer_name: Explicit renderer name. When given it is returned unchanged.
 
     Returns:
@@ -110,7 +110,7 @@ def load_renderer(base_model: str, renderer_name: str | None = None) -> Renderer
     Tinker key needed) and cached by tinker-cookbook.
 
     Args:
-        base_model: Tinker base model name, for example ``"Qwen/Qwen3-8B"``.
+        base_model: Tinker base model name, for example ``"Qwen/Qwen3.5-4B"``.
         renderer_name: Renderer to use. Defaults to the one recommended for the model.
 
     Returns:

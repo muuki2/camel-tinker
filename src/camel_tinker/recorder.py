@@ -194,7 +194,7 @@ class TrajectoryRecorder:
 
     Example:
         >>> recorder = TrajectoryRecorder("runs/trajectories.jsonl")
-        >>> model = create_tinker_model("Qwen/Qwen3-8B", recorder=recorder)
+        >>> model = create_tinker_model("Qwen/Qwen3.5-4B", recorder=recorder)
         >>> with recorder.tag(agent_id="solver"):
         ...     ChatAgent(model=model).step("Hi")
     """
