@@ -4,13 +4,13 @@
 OpenAI client interface that the OpenAI-compatible backend of CAMEL uses
 (``client.chat.completions.create``). They do these steps:
 
-1. They make the prompt from the conversation with a tinker-cookbook renderer.
+1. They make the prompt from the conversation with a renderer of ``tml-renderers``.
 2. They sample with a :class:`tinker.SamplingClient`.
 3. They parse the sampled tokens, with the tool calls, into a ``ChatCompletion``.
 
 Each completion has an additional ``tinker`` field. The field contains the
-renderer name, the base model, a fingerprint of the prompt, and the sampled
-token IDs. The trajectory recorder keeps this field. Thus, the trainer can train
+settings of the renderer, the base model, a fingerprint of the prompt, and the
+sampled token IDs. The trajectory recorder keeps this field. Thus, the trainer can train
 on the tokens that the model wrote. The trainer can also make sure that its
 prompt is the prompt that the model saw.
 """
@@ -27,11 +27,19 @@ from typing import Any, Protocol
 
 import tinker
 from openai.types.chat import ChatCompletion
-from tinker_cookbook.exceptions import RendererError
-from tinker_cookbook.renderers import ParseTermination, Renderer
 
 from .recorder import is_unset
-from .rendering import prompt_fingerprint, renderer_message_to_openai, to_renderer_messages
+from .rendering import (
+    MALFORMED,
+    Parser,
+    Renderer,
+    RendererConfig,
+    parse_completion,
+    prompt_fingerprint,
+    render_prompt,
+    renderer_config,
+    stop_sequences,
+)
 
 __all__ = [
     "DEFAULT_MAX_TOKENS",
@@ -76,9 +84,14 @@ class SamplingClientLike(Protocol):
 @dataclass(frozen=True)
 class _PreparedRequest:
     prompt: tinker.ModelInput
+    parser: Parser
     num_samples: int
     params: tinker.SamplingParams
     timeout: float | None
+    used_call_ids: tuple[str, ...]
+    """The tool call IDs that the conversation of the request has already."""
+    caller_stop: bool
+    """``True`` if the request has stop sequences of its own."""
 
 
 class _NativeEngine:
@@ -91,7 +104,6 @@ class _NativeEngine:
         *,
         model_name: str,
         base_model: str,
-        renderer_name: str,
         default_max_tokens: int,
         timeout: float | None,
     ) -> None:
@@ -103,7 +115,7 @@ class _NativeEngine:
         self.renderer = renderer
         self.model_name = model_name
         self.base_model = base_model
-        self.renderer_name = renderer_name
+        self.renderer_config: RendererConfig = renderer_config(renderer)
         self.default_max_tokens = default_max_tokens
         self.timeout = timeout
         self._warned_fields: set[str] = set()
@@ -160,11 +172,11 @@ class _NativeEngine:
             self._warn_once(
                 "extra_body",
                 "native Tinker transport ignores extra_body (%s). The renderer sets the "
-                "chat template: to turn thinking on or off, pass renderer_name",
+                "chat template: to turn thinking on or off, pass another renderer",
                 ", ".join(sorted(map(str, extra_body))) if isinstance(extra_body, Mapping) else "",
             )
 
-        renderer_stops = self.renderer.get_stop_sequences()
+        renderer_stops = stop_sequences(self.renderer)
         if stop:
             extra = [stop] if isinstance(stop, str) else list(stop)
             if renderer_stops and not all(isinstance(s, str) for s in renderer_stops):
@@ -180,8 +192,14 @@ class _NativeEngine:
             if field not in _IGNORED_FIELDS:
                 self._warn_once(field, "native Tinker transport ignores request field %r", field)
 
-        rendered = to_renderer_messages(messages, tools, self.renderer)
-        prompt = self.renderer.build_generation_prompt(rendered)
+        prompt, parser = render_prompt(self.renderer, messages, tools)
+        used_call_ids = tuple(
+            str(call["id"])
+            for message in messages
+            if isinstance(message, Mapping)
+            for call in message.get("tool_calls") or []
+            if isinstance(call, Mapping) and call.get("id")
+        )
         sampling: dict[str, Any] = {
             "max_tokens": max_tokens,
             "temperature": 1.0 if temperature is None else float(temperature),
@@ -193,21 +211,13 @@ class _NativeEngine:
             sampling["top_k"] = int(top_k)
         return _PreparedRequest(
             prompt=prompt,
+            parser=parser,
             num_samples=num_samples,
             params=tinker.SamplingParams(**sampling),
             timeout=None if timeout is None else float(timeout),
+            used_call_ids=used_call_ids,
+            caller_stop=bool(stop),
         )
-
-    def _parse(self, tokens: list[int]) -> tuple[dict[str, Any], ParseTermination | None, int]:
-        """Parse sampled tokens. Also return the number of tool calls that did not parse."""
-        try:
-            message, termination = self.renderer.parse_response(tokens)
-        except RendererError as exc:
-            logger.warning("renderer could not parse a response (%s); returning raw text", exc)
-            text = str(self.renderer.tokenizer.decode(tokens))
-            return {"role": "assistant", "content": text}, None, 0
-        unparsed = len(message.get("unparsed_tool_calls", []))
-        return renderer_message_to_openai(message), termination, unparsed
 
     def to_completion(self, prepared: _PreparedRequest, response: Any) -> ChatCompletion:
         choices: list[dict[str, Any]] = []
@@ -216,7 +226,21 @@ class _NativeEngine:
         for index, sequence in enumerate(response.sequences):
             tokens = [int(t) for t in sequence.tokens]
             completion_tokens += len(tokens)
-            message, termination, unparsed = self._parse(tokens)
+            # A stop sequence of the caller can end a response before its end token.
+            caller_stopped = prepared.caller_stop and sequence.stop_reason == "stop"
+            message, termination, unparsed = parse_completion(
+                self.renderer,
+                prepared.parser,
+                tokens,
+                used_call_ids=prepared.used_call_ids,
+                add_end_token=caller_stopped,
+            )
+            incomplete = caller_stopped or sequence.stop_reason == "length"
+            if termination == MALFORMED and not incomplete:
+                logger.warning(
+                    "a response of the model did not parse; the text that did not parse "
+                    "stays in the content"
+                )
             if message.get("tool_calls"):
                 finish_reason = "tool_calls"
             elif sequence.stop_reason == "length":
@@ -227,8 +251,7 @@ class _NativeEngine:
             token_records.append(
                 {
                     "token_ids": tokens,
-                    # None: the renderer raised while parsing.
-                    "termination": None if termination is None else str(termination),
+                    "termination": termination,
                     "unparsed_tool_calls": unparsed,
                 }
             )
@@ -248,7 +271,7 @@ class _NativeEngine:
                 },
                 "tinker": {
                     "base_model": self.base_model,
-                    "renderer": self.renderer_name,
+                    "renderer": self.renderer_config,
                     "prompt_token_count": prompt_tokens,
                     "prompt_sha256": prompt_fingerprint(prepared.prompt),
                     "choices": token_records,
@@ -321,7 +344,6 @@ class _BaseClient:
         *,
         model_name: str,
         base_model: str,
-        renderer_name: str,
         default_max_tokens: int = DEFAULT_MAX_TOKENS,
         timeout: float | None = None,
     ) -> None:
@@ -330,7 +352,6 @@ class _BaseClient:
             renderer,
             model_name=model_name,
             base_model=base_model,
-            renderer_name=renderer_name,
             default_max_tokens=default_max_tokens,
             timeout=timeout,
         )
@@ -342,13 +363,13 @@ class _BaseClient:
         return self._engine.renderer
 
     @property
-    def renderer_name(self) -> str:
-        """The name of the renderer, as ``tinker_cookbook.renderers.get_renderer`` takes it."""
-        return self._engine.renderer_name
+    def renderer_config(self) -> RendererConfig:
+        """The settings of the renderer. Each completion records them."""
+        return dict(self._engine.renderer_config)
 
     @property
     def base_model(self) -> str:
-        """The Tinker base model. The renderer uses the tokenizer of this model."""
+        """The Tinker base model. The renderer must be a renderer for this model."""
         return self._engine.base_model
 
 
@@ -370,12 +391,10 @@ class TinkerChatClient(_BaseClient):
     Args:
         sampling_client: A Tinker sampling client for a base model or a checkpoint.
         renderer: The renderer for the base model. It must be the renderer that
-            training uses.
+            training uses. Each completion records its settings.
         model_name: The name that the completions give: the base model or a
             ``tinker://`` path.
-        base_model: The base model. The renderer uses the tokenizer of this model.
-        renderer_name: The registry name of the renderer. Each completion records
-            it.
+        base_model: The base model. Each completion records it.
         default_max_tokens: The length of a completion if a request sets none.
         timeout: The time in seconds to wait for a response if a request sets no
             ``timeout``. With ``None``, the client waits as long as the Tinker SDK
@@ -392,7 +411,6 @@ class TinkerChatClient(_BaseClient):
         *,
         model_name: str,
         base_model: str,
-        renderer_name: str,
         default_max_tokens: int = DEFAULT_MAX_TOKENS,
         timeout: float | None = None,
     ) -> None:
@@ -401,7 +419,6 @@ class TinkerChatClient(_BaseClient):
             renderer,
             model_name=model_name,
             base_model=base_model,
-            renderer_name=renderer_name,
             default_max_tokens=default_max_tokens,
             timeout=timeout,
         )
@@ -422,7 +439,6 @@ class AsyncTinkerChatClient(_BaseClient):
         *,
         model_name: str,
         base_model: str,
-        renderer_name: str,
         default_max_tokens: int = DEFAULT_MAX_TOKENS,
         timeout: float | None = None,
     ) -> None:
@@ -431,7 +447,6 @@ class AsyncTinkerChatClient(_BaseClient):
             renderer,
             model_name=model_name,
             base_model=base_model,
-            renderer_name=renderer_name,
             default_max_tokens=default_max_tokens,
             timeout=timeout,
         )

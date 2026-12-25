@@ -14,9 +14,13 @@ from camel_tinker.dataset import (
 )
 from camel_tinker.native import TinkerChatClient
 from camel_tinker.recorder import TrajectoryRecorder
-from camel_tinker.rendering import SAMPLED_KEY, conversation_to_examples
+from camel_tinker.rendering import SAMPLED_KEY, conversation_to_examples, renderer_config
 
-from .fakes import FakeSamplingClient, ScriptedOpenAI, decode, fake_renderer
+from .fakes import BASE_MODELS, FakeSamplingClient, ScriptedOpenAI, decode, make_renderer
+
+# The scripts of this file have no reasoning. Thus, the renderer is the Qwen3 renderer
+# that does not think. It has the tokenizer of the default test renderer.
+BASE_MODEL = BASE_MODELS["qwen3_instruct"]
 
 TOOLS = [
     {
@@ -123,10 +127,9 @@ def test_native_records_attach_sampled_tokens(recorder: TrajectoryRecorder) -> N
     ]
     native = TinkerChatClient(
         FakeSamplingClient(script),
-        fake_renderer("qwen3_instruct"),
-        model_name="fake/qwen3",
-        base_model="fake/qwen3",
-        renderer_name="qwen3_instruct",
+        make_renderer("qwen3_instruct"),
+        model_name=BASE_MODEL,
+        base_model=BASE_MODEL,
     )
     client = recorder.wrap(native, transport="native")
     first = client.chat.completions.create(messages=[SYSTEM, USER], tools=TOOLS)
@@ -142,14 +145,15 @@ def test_native_records_attach_sampled_tokens(recorder: TrajectoryRecorder) -> N
     (conversation,) = build_conversations(recorder.path)
     turns = [m for m in conversation.messages if m["role"] == "assistant"]
     assert [decode(t[SAMPLED_KEY]["token_ids"]) for t in turns] == script
-    assert {t[SAMPLED_KEY]["renderer"] for t in turns} == {"qwen3_instruct"}
+    config = renderer_config(make_renderer("qwen3_instruct"))
+    assert [t[SAMPLED_KEY]["renderer"] for t in turns] == [config, config]
+    assert {t[SAMPLED_KEY]["base_model"] for t in turns} == {BASE_MODEL}
 
     examples = conversation_to_examples(
         conversation.messages,
         conversation.tools,
-        fake_renderer("qwen3_instruct"),
-        base_model="fake/qwen3",
-        renderer_name="qwen3_instruct",
+        make_renderer("qwen3_instruct"),
+        base_model=BASE_MODEL,
     )
     for (model_input, weights), text in zip(examples, script, strict=True):
         tokens, mask = model_input.to_ints(), weights.tolist()
@@ -205,10 +209,9 @@ def test_truncated_responses_are_not_trained_by_default(recorder: TrajectoryReco
     sampler = FakeSamplingClient(["The answer"], stop_reason="length")
     native = TinkerChatClient(
         sampler,
-        fake_renderer("qwen3_instruct"),
+        make_renderer("qwen3_instruct"),
         model_name="m",
-        base_model="fake/qwen3",
-        renderer_name="qwen3_instruct",
+        base_model=BASE_MODEL,
     )
     recorder.wrap(native).chat.completions.create(messages=[USER])
     assert build_conversations(recorder.path) == []
@@ -291,10 +294,9 @@ def test_no_record_is_lost_when_a_recorder_continues_after_an_interrupted_write(
 def native_client(script: list[str]) -> TinkerChatClient:
     return TinkerChatClient(
         FakeSamplingClient(script),
-        fake_renderer("qwen3_instruct"),
-        model_name="fake/qwen3",
-        base_model="fake/qwen3",
-        renderer_name="qwen3_instruct",
+        make_renderer("qwen3_instruct"),
+        model_name=BASE_MODEL,
+        base_model=BASE_MODEL,
     )
 
 
@@ -375,7 +377,7 @@ def test_a_final_call_with_n_choices_adds_no_turn(recorder: TrajectoryRecorder) 
     "text",
     [
         '<tool_call>\n{"name": "add", "arguments": {a: 2}}\n</tool_call><|im_end|>',
-        "a<|im_end|>b<|im_end|>",  # the renderer raises on two stop tokens
+        "a<|im_end|>b<|im_end|>",  # the parser refuses tokens after the end token
     ],
 )
 def test_malformed_outputs_are_not_trained_by_default(

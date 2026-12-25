@@ -11,11 +11,10 @@ from camel.models import BaseModelBackend, ModelFactory
 from camel.types import ModelPlatformType
 from camel.utils import BaseTokenCounter
 from openai import AsyncOpenAI, OpenAI
-from tinker_cookbook.renderers import Renderer
 
 from .native import DEFAULT_MAX_TOKENS, AsyncTinkerChatClient, SamplingClientLike, TinkerChatClient
 from .recorder import TrajectoryRecorder
-from .rendering import load_renderer, resolve_renderer_name
+from .rendering import Renderer, load_renderer
 
 __all__ = [
     "API_KEY_ENV",
@@ -59,8 +58,9 @@ class TokenizerTokenCounter(BaseTokenCounter):
     for each message, for the chat template.
 
     Args:
-        tokenizer: A tokenizer of the Hugging Face type, with ``encode`` and
-            ``decode``.
+        tokenizer: The tokenizer of a renderer (``renderer.tokenizer``), with
+            ``encode_ordinary`` and ``decode``. A tokenizer of the Hugging Face
+            type, with ``encode`` and ``decode``, is also correct.
         per_message_overhead: The number of tokens that the counter adds for each
             message, for the template markers.
     """
@@ -89,6 +89,9 @@ class TokenizerTokenCounter(BaseTokenCounter):
 
     def encode(self, text: str) -> list[int]:
         """Change ``text`` into token IDs, without special tokens."""
+        encode_ordinary = getattr(self._tokenizer, "encode_ordinary", None)
+        if encode_ordinary is not None:
+            return list(encode_ordinary(text))
         return list(self._tokenizer.encode(text, add_special_tokens=False))
 
     def decode(self, token_ids: list[int]) -> str:
@@ -101,7 +104,7 @@ def create_tinker_model(
     *,
     transport: Transport = "native",
     base_model: str | None = None,
-    renderer_name: str | None = None,
+    renderer: Renderer | Mapping[str, Any] | None = None,
     model_config_dict: Mapping[str, Any] | None = None,
     recorder: TrajectoryRecorder | None = None,
     agent_id: str | None = None,
@@ -111,7 +114,6 @@ def create_tinker_model(
     base_url: str | None = None,
     service_client: tinker.ServiceClient | None = None,
     sampling_client: SamplingClientLike | None = None,
-    renderer: Renderer | None = None,
     default_max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> BaseModelBackend:
     """Return a CAMEL model backend that uses a Tinker model.
@@ -120,9 +122,9 @@ def create_tinker_model(
     transports:
 
     * ``"native"`` (default): The client samples with the ``SamplingClient`` of the
-      Tinker SDK. It makes the prompt with the tinker-cookbook renderer for the base
-      model. :func:`camel_tinker.train` uses the same renderer. The renderer parses
-      the tool calls. The records contain the sampled token IDs. Thus, training uses
+      Tinker SDK. It makes the prompt with the ``tml-renderers`` renderer for the
+      base model. :func:`camel_tinker.train` uses the same renderer. The renderer
+      parses the tool calls. The records contain the sampled token IDs. Thus, training uses
       the tokens that the model wrote.
     * ``"openai"``: The client connects to the Tinker OpenAI-compatible endpoint
       (beta). The Tinker server applies the chat template, and training renders the
@@ -142,10 +144,13 @@ def create_tinker_model(
         base_model: The base model of a checkpoint. If you do not give it, the
             native transport gets it from Tinker. A base model name does not need
             it. The OpenAI transport ignores it.
-        renderer_name: The renderer for the native transport. The default is the
-            renderer that tinker-cookbook recommends for the base model. Use the
-            same renderer for training. The OpenAI transport ignores it, because
-            the Tinker server applies the chat template.
+        renderer: The renderer for the native transport. The default is the
+            default renderer of the base model. To use other settings, give a
+            renderer of ``tml_renderers.renderers``, for example
+            ``Qwen35.disable_thinking()``, or a renderer config, for example
+            ``TrainResult.renderer_config``. Use the same renderer for training.
+            The OpenAI transport does not accept a renderer, because the Tinker
+            server applies the chat template.
         model_config_dict: Default values for each request, for example
             ``{"temperature": 0.7, "max_tokens": 1024}``.
         recorder: If you give a recorder, it records each request and each
@@ -166,8 +171,6 @@ def create_tinker_model(
         sampling_client: A sampling client to use, so that the backend does not
             make one (native transport). To load a model only one time, give the
             same client to each backend.
-        renderer: A renderer to use, so that the backend does not load one (native
-            transport). It needs ``renderer_name`` and ``base_model``.
         default_max_tokens: The length of a completion if a request sets none
             (native transport). The OpenAI transport ignores it.
 
@@ -188,10 +191,9 @@ def create_tinker_model(
         client, async_client, counter = _native_clients(
             model,
             base_model=base_model,
-            renderer_name=renderer_name,
+            renderer=renderer,
             service_client=service_client,
             sampling_client=sampling_client,
-            renderer=renderer,
             default_max_tokens=default_max_tokens,
             timeout=timeout,
         )
@@ -228,15 +230,12 @@ def _native_clients(
     model: str,
     *,
     base_model: str | None,
-    renderer_name: str | None,
+    renderer: Renderer | Mapping[str, Any] | None,
     service_client: tinker.ServiceClient | None,
     sampling_client: SamplingClientLike | None,
-    renderer: Renderer | None,
     default_max_tokens: int,
     timeout: float | None,
 ) -> tuple[TinkerChatClient, AsyncTinkerChatClient, BaseTokenCounter]:
-    if renderer is not None and (renderer_name is None or base_model is None):
-        raise ValueError("pass renderer_name and base_model together with renderer")
     # Checked here, before a sampling client is created on Tinker.
     if default_max_tokens < 1:
         raise ValueError(f"default_max_tokens must be at least 1, got {default_max_tokens}")
@@ -244,6 +243,14 @@ def _native_clients(
         raise ValueError(f"timeout must be positive, got {timeout}")
 
     checkpoint = is_checkpoint_path(model)
+    if base_model is None and not checkpoint:
+        base_model = model
+    # Made here if possible, before a sampling client is created on Tinker. Thus, a
+    # model without a renderer stops the call before it uses the service.
+    loaded: Renderer | None = None
+    if renderer is not None or base_model is not None:
+        loaded = load_renderer(base_model or model, renderer)
+
     if sampling_client is None:
         service = service_client or tinker.ServiceClient()
         future = (
@@ -254,29 +261,23 @@ def _native_clients(
         sampling_client = future.result()
 
     if base_model is None:
-        if checkpoint:
-            get_base_model = getattr(sampling_client, "get_base_model", None)
-            if get_base_model is None:
-                raise ValueError("pass base_model for a checkpoint path")
-            base_model = str(get_base_model())
-        else:
-            base_model = model
-
-    name = resolve_renderer_name(base_model, renderer_name)
-    if renderer is None:
-        renderer = load_renderer(base_model, name)
+        get_base_model = getattr(sampling_client, "get_base_model", None)
+        if get_base_model is None:
+            raise ValueError("pass base_model for a checkpoint path")
+        base_model = str(get_base_model())
+    if loaded is None:
+        loaded = load_renderer(base_model)
 
     shared: dict[str, Any] = {
         "model_name": model,
         "base_model": base_model,
-        "renderer_name": name,
         "default_max_tokens": default_max_tokens,
         "timeout": timeout,
     }
     return (
-        TinkerChatClient(sampling_client, renderer, **shared),
-        AsyncTinkerChatClient(sampling_client, renderer, **shared),
-        TokenizerTokenCounter(renderer.tokenizer),
+        TinkerChatClient(sampling_client, loaded, **shared),
+        AsyncTinkerChatClient(sampling_client, loaded, **shared),
+        TokenizerTokenCounter(loaded.tokenizer),
     )
 
 

@@ -1,62 +1,74 @@
-"""Offline stand-ins for the tokenizer, the Tinker clients and the OpenAI client."""
+"""Offline stand-ins for the Tinker clients and the OpenAI client, and the test renderers."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Any, Generic, TypeVar
 
 import numpy as np
 import tinker
 from openai.types.chat import ChatCompletion
-from tinker_cookbook.renderers import Renderer, get_renderer
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-from transformers import PreTrainedTokenizerFast
+from tml_renderers import renderers as presets
+
+from camel_tinker.rendering import Renderer
 
 T = TypeVar("T")
 
-QWEN_SPECIAL_TOKENS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
-QWEN_ADDED_TOKENS = [
-    "<think>",
-    "</think>",
-    "<tool_call>",
-    "</tool_call>",
-    "<tool_response>",
-    "</tool_response>",
-]
+RENDERERS: dict[str, Callable[[], Renderer]] = {
+    "qwen3": presets.Qwen3,
+    "qwen3_disable_thinking": presets.Qwen3.disable_thinking,
+    "qwen3_instruct": presets.Qwen3.instruct,
+    "qwen3_5": presets.Qwen35,
+    "qwen3_5_disable_thinking": presets.Qwen35.disable_thinking,
+    "qwen3_5_preserve_thinking": lambda: presets.Qwen35(strip_thinking_from_history=False),
+    "qwen3_8": presets.Qwen38,
+    "qwen4": presets.Qwen4,
+    "role_colon": presets.Inkling2RoleColon,
+}
+"""The renderers of the tests, by a short name.
+
+They are the real renderers of tml-renderers. Each contains its real tokenizer,
+so the tests need no download."""
+
+BASE_MODELS = {
+    "qwen3": "Qwen/Qwen3-8B",
+    "qwen3_disable_thinking": "Qwen/Qwen3-8B",
+    "qwen3_instruct": "Qwen/Qwen3-4B-Instruct-2507",
+    "qwen3_5": "Qwen/Qwen3.5-4B",
+    "qwen3_5_disable_thinking": "Qwen/Qwen3.5-4B",
+    "qwen3_5_preserve_thinking": "Qwen/Qwen3.5-4B",
+    "qwen3_8": "Qwen/Qwen3.8-27B",
+    "qwen4": "Qwen/Qwen4-35B-A3B",
+    "role_colon": "thinkingmachines/Inkling-2-Mini-Base",
+}
+"""A Tinker base model for each test renderer. Not each renderer is its model's default."""
 
 
-@cache
-def fake_qwen_tokenizer() -> Any:
-    """A byte-level tokenizer with Qwen's chat tokens, built without any download.
-
-    Every byte is one token, and the chat-template markers are single tokens, so the
-    real tinker-cookbook Qwen3 renderers work with it unchanged.
-    """
-    vocab = {ch: i for i, ch in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
-    backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
-    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
-    backend.decoder = decoders.ByteLevel()
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, name_or_path="fake/qwen3")
-    tokenizer.add_special_tokens({"additional_special_tokens": QWEN_SPECIAL_TOKENS})
-    tokenizer.add_tokens(QWEN_ADDED_TOKENS)
-    return tokenizer
+def make_renderer(name: str = "qwen3") -> Renderer:
+    """A renderer of :data:`RENDERERS`."""
+    return RENDERERS[name]()
 
 
-def fake_renderer(name: str = "qwen3") -> Renderer:
-    """A real tinker-cookbook renderer backed by :func:`fake_qwen_tokenizer`."""
-    return get_renderer(name, fake_qwen_tokenizer(), model_name="fake/qwen3")
+def encode(text: str, renderer: str = "qwen3") -> list[int]:
+    """Tokenize ``text`` as the model writes it: each special token is one token ID."""
+    tokenizer: Any = make_renderer(renderer).tokenizer
+    specials = sorted(tokenizer.all_special_tokens, key=len, reverse=True)
+    tokens: list[int] = []
+    position = 0
+    for match in re.finditer("|".join(map(re.escape, specials)), text):
+        tokens.extend(tokenizer.encode_ordinary(text[position : match.start()]))
+        tokens.append(tokenizer.encode_special(match.group()))
+        position = match.end()
+    tokens.extend(tokenizer.encode_ordinary(text[position:]))
+    return tokens
 
 
-def encode(text: str) -> list[int]:
-    return list(fake_qwen_tokenizer().encode(text, add_special_tokens=False))
-
-
-def decode(tokens: Sequence[int]) -> str:
-    return str(fake_qwen_tokenizer().decode(list(tokens)))
+def decode(tokens: Sequence[int], renderer: str = "qwen3") -> str:
+    return str(make_renderer(renderer).tokenizer.decode(list(tokens)))
 
 
 class FakeFuture(Generic[T]):
@@ -87,19 +99,26 @@ class FakeSamplingClient:
     """Returns scripted completions and remembers every prompt it was given.
 
     Each script entry is the text the model "generates" (it is tokenized with the
-    fake tokenizer), or a list of token ids.
+    tokenizer of ``renderer``, a name of :data:`RENDERERS`), or a list of token ids.
     """
 
-    def __init__(self, script: Sequence[str | list[int]], *, stop_reason: str = "stop") -> None:
+    def __init__(
+        self,
+        script: Sequence[str | list[int]],
+        *,
+        stop_reason: str = "stop",
+        renderer: str = "qwen3",
+    ) -> None:
         self._script = list(script)
         self._stop_reason = stop_reason
+        self._renderer = renderer
         self.calls: list[SampleCall] = []
 
     def _next(self) -> list[int]:
         if not self._script:
             raise AssertionError("FakeSamplingClient script exhausted")
         item = self._script.pop(0)
-        return encode(item) if isinstance(item, str) else list(item)
+        return encode(item, self._renderer) if isinstance(item, str) else list(item)
 
     def sample(
         self,
@@ -120,7 +139,7 @@ class FakeSamplingClient:
         return FakeFuture(tinker.SampleResponse(sequences=sequences))
 
     def get_base_model(self) -> str:
-        return "fake/qwen3"
+        return BASE_MODELS[self._renderer]
 
 
 @dataclass
@@ -222,17 +241,20 @@ class FakeTrainingClient:
 
 
 class FakeServiceClient:
-    def __init__(self, sampling_script: Sequence[str | list[int]] = ()) -> None:
+    def __init__(
+        self, sampling_script: Sequence[str | list[int]] = (), *, renderer: str = "qwen3"
+    ) -> None:
         self.training_clients: list[FakeTrainingClient] = []
         self.sampling_requests: list[dict[str, str | None]] = []
         self.states: dict[str, FakeTrainingClient] = {}
         self._sampling_script = list(sampling_script)
+        self._renderer = renderer
 
     def create_sampling_client(
         self, model_path: str | None = None, base_model: str | None = None, **_: Any
     ) -> FakeFuture[FakeSamplingClient]:
         self.sampling_requests.append({"model_path": model_path, "base_model": base_model})
-        return FakeFuture(FakeSamplingClient(self._sampling_script))
+        return FakeFuture(FakeSamplingClient(self._sampling_script, renderer=self._renderer))
 
     def create_lora_training_client(
         self, base_model: str, rank: int = 32, **_: Any

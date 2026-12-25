@@ -20,7 +20,9 @@ from camel_tinker.recorder import (
 )
 
 from .agent_helpers import NATIVE_FINAL, NATIVE_TOOL_CALL, QUESTION, SYSTEM_PROMPT, add
-from .fakes import FakeSamplingClient, ScriptedOpenAI, decode, fake_renderer
+from .fakes import BASE_MODELS, FakeSamplingClient, ScriptedOpenAI, decode, make_renderer
+
+BASE_MODEL = BASE_MODELS["qwen3_instruct"]
 
 ADD_TOOL = {
     "type": "function",
@@ -78,18 +80,25 @@ def test_native_records_keep_sampled_token_ids(tmp_path: Path) -> None:
     text = "The answer is 5.<|im_end|>"
     native = TinkerChatClient(
         FakeSamplingClient([text]),
-        fake_renderer("qwen3_instruct"),
-        model_name="fake/qwen3",
-        base_model="fake/qwen3",
-        renderer_name="qwen3_instruct",
+        make_renderer("qwen3_instruct"),
+        model_name=BASE_MODEL,
+        base_model=BASE_MODEL,
     )
     recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
     recorder.wrap(native, transport="native").chat.completions.create(messages=MESSAGES)
     (record,) = read(recorder.path)
     assert record["response"] == {"role": "assistant", "content": "The answer is 5."}
     tinker = record["tinker"]
-    assert tinker["base_model"] == "fake/qwen3"
-    assert tinker["renderer"] == "qwen3_instruct"
+    assert tinker["base_model"] == BASE_MODEL
+    # The settings of the renderer, in a form that JSON contains.
+    assert tinker["renderer"] == {
+        "renderer": "Qwen3",
+        "strip_thinking_from_history": True,
+        "support_thinking": False,
+        "prefix_empty_thinking": False,
+        "vision": False,
+        "config_version": 1,
+    }
     assert decode(tinker["completion_token_ids"]) == text
     assert tinker["termination"] == "stop_sequence"
     assert tinker["prompt_token_count"] == record["usage"]["prompt_tokens"]
@@ -274,10 +283,9 @@ def test_n_choices_are_recorded_as_alternatives(tmp_path: Path) -> None:
     texts = ["A.<|im_end|>", "B.<|im_end|>"]
     native = TinkerChatClient(
         FakeSamplingClient(texts),
-        fake_renderer("qwen3_instruct"),
+        make_renderer("qwen3_instruct"),
         model_name="m",
-        base_model="fake/qwen3",
-        renderer_name="qwen3_instruct",
+        base_model=BASE_MODEL,
     )
     recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
     recorder.wrap(native).chat.completions.create(messages=MESSAGES, n=2)
@@ -304,10 +312,7 @@ def test_tags_do_not_reach_camel_step_timeout_threads(
 
     def model(agent_id: str | None):
         return create_tinker_model(
-            "fake/qwen3",
-            base_model="fake/qwen3",
-            renderer_name="qwen3",
-            renderer=fake_renderer("qwen3"),
+            BASE_MODELS["qwen3"],
             sampling_client=FakeSamplingClient([NATIVE_TOOL_CALL, NATIVE_FINAL]),
             recorder=recorder,
             agent_id=agent_id,

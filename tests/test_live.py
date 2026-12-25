@@ -38,7 +38,7 @@ from camel_tinker import (
     train,
 )
 from camel_tinker.backend import API_KEY_ENV, DEFAULT_OPENAI_BASE_URL, OPENAI_BASE_URL_ENV
-from camel_tinker.rendering import load_renderer, to_renderer_messages
+from camel_tinker.rendering import load_renderer, render_prompt
 
 from .agent_helpers import add
 
@@ -273,7 +273,7 @@ def test_training_continues_from_a_checkpoint(
     model = create_tinker_model(
         continued.sampler_path,
         base_model=continued.base_model,
-        renderer_name=continued.renderer_name,
+        renderer=continued.renderer_config,
         model_config_dict={"max_tokens": 64},
     )
     completion: Any = model.run([{"role": "user", "content": "Say hello."}])
@@ -287,7 +287,7 @@ def test_trained_checkpoint_reloads_on_the_native_transport(tiny_checkpoint: Tra
     model = create_tinker_model(
         tiny_checkpoint.sampler_path,
         base_model=tiny_checkpoint.base_model,
-        renderer_name=tiny_checkpoint.renderer_name,
+        renderer=tiny_checkpoint.renderer_config,
         model_config_dict={"max_tokens": 256},
     )
     response = agent(model, tools=False).step("What is 2 + 2? Answer with a number.")
@@ -337,16 +337,15 @@ def test_openai_transport_runs_a_tool_using_agent_and_its_records_give_examples(
     print("openai transport tool calls:", response.info["tool_calls"])
     assert response.msgs
 
-    # The endpoint and the tinker-cookbook renderer do not make the same prompt
-    # for a request with tools. This line shows the two prompt lengths.
+    # The Tinker server renders the prompt for this transport. This line shows the
+    # prompt length that the endpoint reports and the length that the renderer of
+    # the native transport gives for the same request.
     records = records_of(recorder)
-    renderer = load_renderer(tiny_checkpoint.base_model, tiny_checkpoint.renderer_name)
+    renderer = load_renderer(tiny_checkpoint.base_model, tiny_checkpoint.renderer_config)
     lengths = [
         (
             r["usage"]["prompt_tokens"],
-            renderer.build_generation_prompt(
-                to_renderer_messages(r["messages"], r["tools"], renderer)
-            ).length,
+            render_prompt(renderer, r["messages"], r["tools"])[0].length,
         )
         for r in records
     ]

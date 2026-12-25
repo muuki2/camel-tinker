@@ -5,21 +5,23 @@ from __future__ import annotations
 import logging
 import math
 import random
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 import tinker
-from tinker_cookbook.renderers import Renderer
 from tinker_cookbook.supervised.common import compute_mean_nll, datum_from_model_input_weights
 
 from .dataset import Conversation
 from .rendering import (
     ConversionError,
+    Renderer,
+    RendererConfig,
     conversation_to_checked_examples,
+    describe_renderer,
     load_renderer,
-    resolve_renderer_name,
+    renderer_config,
 )
 
 __all__ = [
@@ -61,9 +63,10 @@ class TrainConfig:
         validation_split: The fraction of the conversations that the run keeps for
             validation, in ``[0, 1)``. The split is by conversation. Thus, the
             turns of one conversation are all in the same part.
-        renderer_name: The renderer. The default is the renderer that
-            tinker-cookbook recommends for the base model. It must be the renderer
-            that inference used.
+        renderer: The renderer. It must be the renderer that inference used. The
+            default is the default renderer of the base model. To use other
+            settings, give a renderer of ``tml_renderers.renderers`` or a renderer
+            config, as ``create_tinker_model`` takes them.
         max_length: The run does not use examples that have more tokens than this.
             It does not cut them. Thus, the model does not learn truncated turns.
         lr_schedule: ``"linear"`` decreases the learning rate by the same quantity
@@ -101,7 +104,7 @@ class TrainConfig:
     epochs: int = 1
     batch_size: int = 8
     validation_split: float = 0.0
-    renderer_name: str | None = None
+    renderer: Renderer | Mapping[str, Any] | None = None
     max_length: int | None = None
     lr_schedule: Literal["linear", "constant"] = "linear"
     loss_reduction: Literal["mean", "none"] = "mean"
@@ -169,7 +172,7 @@ class TrainingPlan:
     """
 
     base_model: str
-    renderer_name: str
+    renderer_config: RendererConfig
     num_conversations: int
     num_train_conversations: int
     num_validation_conversations: int
@@ -215,7 +218,7 @@ class TrainingPlan:
             f"{self.epochs} epoch(s) x {self.steps_per_epoch} step(s) of up to "
             f"{self.batch_size} examples = {self.planned_tokens} tokens; cap "
             f"{self.max_train_tokens} ({'within' if self.within_budget else 'OVER'} budget). "
-            f"Renderer: {self.renderer_name}. Compared with inference: "
+            f"Renderer: {describe_renderer(self.renderer_config)}. Compared with inference: "
             f"{self.num_exact_examples} of "
             f"{self.num_train_examples + self.num_validation_examples} examples are exact, "
             f"{self.num_prompt_mismatches} have a different prompt."
@@ -238,8 +241,8 @@ class TrainResult:
             further, give ``sampler_path`` or ``state_path`` to
             ``TrainConfig.resume_from``.
         base_model: The base model that the run trained.
-        renderer_name: The renderer that the run used. Give it to
-            ``create_tinker_model``.
+        renderer_config: The settings of the renderer that the run used. Give
+            them to ``create_tinker_model`` as ``renderer=``.
         tokens_used: The tokens that the run sent to the Tinker training API.
         metrics: One entry for each optimizer step.
         validation: One entry for each epoch, if there is a validation split.
@@ -249,7 +252,7 @@ class TrainResult:
     dry_run: bool
     sampler_path: str | None
     base_model: str
-    renderer_name: str
+    renderer_config: RendererConfig
     tokens_used: int = 0
     metrics: list[dict[str, float]] = field(default_factory=list)
     validation: list[dict[str, float]] = field(default_factory=list)
@@ -291,20 +294,13 @@ class _Datums:
 
 
 def _datums(
-    conversations: Sequence[Conversation],
-    renderer: Renderer,
-    config: TrainConfig,
-    renderer_name: str,
+    conversations: Sequence[Conversation], renderer: Renderer, config: TrainConfig
 ) -> _Datums:
     out = _Datums()
     for conversation in conversations:
         try:
             examples = conversation_to_checked_examples(
-                conversation.messages,
-                conversation.tools,
-                renderer,
-                base_model=config.base_model,
-                renderer_name=renderer_name,
+                conversation.messages, conversation.tools, renderer, base_model=config.base_model
             )
         except ConversionError as exc:
             logger.warning(
@@ -339,16 +335,14 @@ def _trained_tokens(datums: Iterable[tinker.Datum]) -> int:
 
 
 def _prepare(
-    conversations: Sequence[Conversation], config: TrainConfig, renderer: Renderer | None
+    conversations: Sequence[Conversation], config: TrainConfig
 ) -> tuple[TrainingPlan, list[tinker.Datum], list[tinker.Datum]]:
-    renderer_name = resolve_renderer_name(config.base_model, config.renderer_name)
-    if renderer is None:
-        renderer = load_renderer(config.base_model, renderer_name)
+    renderer = load_renderer(config.base_model, config.renderer)
     train_conversations, val_conversations = _split(
         conversations, config.validation_split, config.seed
     )
-    train = _datums(train_conversations, renderer, config, renderer_name)
-    val = _datums(val_conversations, renderer, config, renderer_name)
+    train = _datums(train_conversations, renderer, config)
+    val = _datums(val_conversations, renderer, config)
     train_datums, val_datums = train.datums, val.datums
     if config.validation_split > 0 and not val_datums:
         logger.warning(
@@ -367,7 +361,7 @@ def _prepare(
         )
     plan = TrainingPlan(
         base_model=config.base_model,
-        renderer_name=renderer_name,
+        renderer_config=renderer_config(renderer),
         num_conversations=len(conversations),
         num_train_conversations=len(train_conversations),
         num_validation_conversations=len(val_conversations),
@@ -398,7 +392,6 @@ def train(
     *,
     dry_run: bool = False,
     service_client: _ServiceClientLike | None = None,
-    renderer: Renderer | None = None,
 ) -> TrainResult:
     """Train a LoRA adapter on Tinker and return the new sampler checkpoint.
 
@@ -414,16 +407,13 @@ def train(
         conversations: The output of :func:`camel_tinker.build_conversations`.
         config: The training settings, with the token limit.
         dry_run: Make the examples and report the counts without a call to Tinker.
-            A dry run loads the tokenizer, which is a free download from the
-            Hugging Face Hub. A dry run does not raise the errors below. Read
+            A dry run needs no download, because the renderer contains its
+            tokenizer. A dry run does not raise the errors below. Read
             ``plan.within_budget`` and ``plan.num_train_examples``.
         service_client: The Tinker service client to use. If you do not give one,
             the Tinker SDK makes one. The SDK reads the key from the
             ``TINKER_API_KEY`` environment variable. If the variable is not set,
             the SDK uses the credentials that its login stored.
-        renderer: A renderer to use, so that the function does not load one. It
-            must be the renderer that ``config.renderer_name`` names, or the
-            recommended renderer.
 
     Returns:
         The plan and the metrics. If the run is not a dry run, the result also has
@@ -444,14 +434,14 @@ def train(
             checkpoint exists already. The error then has a note with the path.
     """
     conversation_list = list(conversations)
-    plan, train_datums, val_datums = _prepare(conversation_list, config, renderer)
+    plan, train_datums, val_datums = _prepare(conversation_list, config)
     logger.info("training plan: %s", plan.summary())
     result = TrainResult(
         plan=plan,
         dry_run=dry_run,
         sampler_path=None,
         base_model=config.base_model,
-        renderer_name=plan.renderer_name,
+        renderer_config=plan.renderer_config,
     )
     if dry_run:
         return result

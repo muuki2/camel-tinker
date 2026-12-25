@@ -18,17 +18,22 @@ from .agent_helpers import (
     SYSTEM_PROMPT,
     make_agent,
 )
-from .fakes import FakeSamplingClient, FakeServiceClient, ScriptedOpenAI, fake_renderer
+from .fakes import (
+    BASE_MODELS,
+    FakeSamplingClient,
+    FakeServiceClient,
+    ScriptedOpenAI,
+    make_renderer,
+)
 
 CHECKPOINT = "tinker://run-1/sampler_weights/base"
+BASE_MODEL = BASE_MODELS["qwen3"]
 
 
 def native_backend(recorder: TrajectoryRecorder):
     return create_tinker_model(
         CHECKPOINT,
-        base_model="fake/qwen3",
-        renderer_name="qwen3",
-        renderer=fake_renderer("qwen3"),
+        base_model=BASE_MODEL,
         sampling_client=FakeSamplingClient([NATIVE_TOOL_CALL, NATIVE_FINAL]),
         recorder=recorder,
     )
@@ -42,7 +47,7 @@ def openai_backend(recorder: TrajectoryRecorder, monkeypatch: pytest.MonkeyPatch
         backend_module, "AsyncOpenAI", lambda **kw: ScriptedOpenAI(script, is_async=True, **kw)
     )
     # CAMEL's default counter for this transport would download a tiktoken encoding.
-    counter = TokenizerTokenCounter(fake_renderer().tokenizer)
+    counter = TokenizerTokenCounter(make_renderer().tokenizer)
     return create_tinker_model(
         CHECKPOINT, transport="openai", recorder=recorder, token_counter=counter
     )
@@ -94,11 +99,11 @@ def test_agent_with_tool_is_recorded_and_becomes_a_dataset(
     # The dataset trains: two examples, one per assistant turn.
     result_ = train(
         [conversation],
-        TrainConfig(
-            base_model="fake/qwen3", renderer_name="qwen3", max_train_tokens=100_000, batch_size=2
-        ),
+        TrainConfig(base_model=BASE_MODEL, max_train_tokens=100_000, batch_size=2),
         service_client=FakeServiceClient(),
-        renderer=fake_renderer("qwen3"),
     )
     assert result_.plan.num_train_examples == 2
+    # The native records have the prompt of each call, so training can compare.
+    assert result_.plan.num_exact_examples == (2 if transport == "native" else 0)
+    assert result_.plan.num_prompt_mismatches == 0
     assert result_.sampler_path is not None

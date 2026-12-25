@@ -5,9 +5,14 @@ import logging
 import pytest
 
 from camel_tinker.native import DEFAULT_MAX_TOKENS, AsyncTinkerChatClient, TinkerChatClient
-from camel_tinker.rendering import prompt_fingerprint, to_renderer_messages
+from camel_tinker.rendering import (
+    prompt_fingerprint,
+    render_prompt,
+    renderer_config,
+    stop_sequences,
+)
 
-from .fakes import FakeSamplingClient, decode, encode, fake_renderer
+from .fakes import BASE_MODELS, FakeSamplingClient, decode, encode, make_renderer
 
 ADD_TOOL = {
     "type": "function",
@@ -31,14 +36,13 @@ TOOL_CALL_TEXT = (
 )
 
 
-def make_client(script, *, renderer_name="qwen3", cls=TinkerChatClient, **kwargs):
-    sampler = FakeSamplingClient(script, **kwargs)
+def make_client(script, *, renderer="qwen3", cls=TinkerChatClient, **kwargs):
+    sampler = FakeSamplingClient(script, renderer=renderer, **kwargs)
     client = cls(
         sampler,
-        fake_renderer(renderer_name),
+        make_renderer(renderer),
         model_name="tinker://run/sampler_weights/x",
-        base_model="fake/qwen3",
-        renderer_name=renderer_name,
+        base_model=BASE_MODELS[renderer],
     )
     return client, sampler
 
@@ -54,9 +58,24 @@ def test_tool_call_is_parsed_into_openai_tool_calls() -> None:
     assert getattr(message, "reasoning_content", None) == "I should call add."
     (call,) = message.tool_calls or []
     assert call.type == "function"
-    assert call.id.startswith("call_")
+    assert call.id
     assert call.function.name == "add"
     assert json.loads(call.function.arguments) == {"a": 2, "b": 3}
+
+
+def test_a_tool_call_gets_an_id_that_the_conversation_does_not_have() -> None:
+    client, _ = make_client([TOOL_CALL_TEXT, TOOL_CALL_TEXT])
+    first = client.chat.completions.create(messages=MESSAGES, tools=[ADD_TOOL])
+    (first_call,) = first.choices[0].message.tool_calls or []
+    history = [
+        *MESSAGES,
+        first.choices[0].message.model_dump(exclude_none=True),
+        {"role": "tool", "content": "5", "tool_call_id": first_call.id},
+    ]
+    second = client.chat.completions.create(messages=history, tools=[ADD_TOOL])
+    (second_call,) = second.choices[0].message.tool_calls or []
+    # CAMEL connects each tool result to its call with the ID.
+    assert second_call.id and second_call.id != first_call.id
 
 
 def test_final_answer_and_usage() -> None:
@@ -80,8 +99,9 @@ def test_completion_records_sampled_tokens_and_renderer() -> None:
     client, sampler = make_client([TOOL_CALL_TEXT])
     completion = client.chat.completions.create(messages=MESSAGES, tools=[ADD_TOOL])
     extra = completion.model_dump()["tinker"]
-    assert extra["base_model"] == "fake/qwen3"
-    assert extra["renderer"] == "qwen3"
+    assert extra["base_model"] == BASE_MODELS["qwen3"]
+    assert extra["renderer"] == renderer_config(make_renderer("qwen3"))
+    assert extra["renderer"] == client.renderer_config
     assert extra["prompt_token_count"] == sampler.calls[0].prompt.length
     assert extra["prompt_sha256"] == prompt_fingerprint(sampler.calls[0].prompt)
     (sampled,) = extra["choices"]
@@ -94,16 +114,14 @@ def test_prompt_is_rendered_with_tools_and_default_sampling_params() -> None:
     client.chat.completions.create(messages=MESSAGES, tools=[ADD_TOOL], model="ignored")
 
     renderer = client.renderer
-    expected = renderer.build_generation_prompt(
-        to_renderer_messages(MESSAGES, [ADD_TOOL], renderer)
-    )
+    expected, _ = render_prompt(renderer, MESSAGES, [ADD_TOOL])
     (call,) = sampler.calls
     assert call.prompt.to_ints() == expected.to_ints()
     assert call.num_samples == 1
     assert call.sampling_params.max_tokens == DEFAULT_MAX_TOKENS
     assert call.sampling_params.temperature == 1.0
     assert call.sampling_params.top_k == -1  # Tinker's value for "no top-k"
-    assert call.sampling_params.stop == renderer.get_stop_sequences()
+    assert call.sampling_params.stop == stop_sequences(renderer)
 
 
 def test_sampling_params_are_forwarded() -> None:
@@ -138,7 +156,7 @@ def test_max_completion_tokens_takes_precedence() -> None:
     ],
 )
 def test_malformed_tool_calls_become_text_not_tool_calls(text: str) -> None:
-    client, _ = make_client([text], renderer_name="qwen3_instruct")
+    client, _ = make_client([text], renderer="qwen3_instruct")
     completion = client.chat.completions.create(messages=MESSAGES, tools=[ADD_TOOL])
     (choice,) = completion.choices
     assert choice.message.tool_calls is None
@@ -153,7 +171,7 @@ def test_two_tool_calls_in_one_response() -> None:
         '<tool_call>\n{"name": "add", "arguments": {"a": 1, "b": 1}}\n</tool_call>\n'
         '<tool_call>\n{"name": "add", "arguments": {"a": 2, "b": 3}}\n</tool_call><|im_end|>'
     )
-    client, _ = make_client([text], renderer_name="qwen3_instruct")
+    client, _ = make_client([text], renderer="qwen3_instruct")
     completion = client.chat.completions.create(messages=MESSAGES, tools=[ADD_TOOL])
     (choice,) = completion.choices
     calls = choice.message.tool_calls or []
@@ -168,7 +186,7 @@ def test_valid_and_invalid_calls_in_one_response() -> None:
         '<tool_call>\n{"name": "add", "arguments": {"a": 1, "b": 1}}\n</tool_call>\n'
         "<tool_call>\n{broken}\n</tool_call><|im_end|>"
     )
-    client, _ = make_client([text], renderer_name="qwen3_instruct")
+    client, _ = make_client([text], renderer="qwen3_instruct")
     completion = client.chat.completions.create(messages=MESSAGES, tools=[ADD_TOOL])
     message = completion.choices[0].message
     assert [c.function.name for c in message.tool_calls or []] == ["add"]
@@ -190,7 +208,8 @@ def test_unparseable_response_falls_back_to_raw_text(caplog: pytest.LogCaptureFi
     with caplog.at_level(logging.WARNING):
         completion = client.chat.completions.create(messages=MESSAGES)
     assert completion.choices[0].message.content == "a<|im_end|>b<|im_end|>"
-    assert "could not parse" in caplog.text
+    assert "did not parse" in caplog.text
+    assert completion.model_dump()["tinker"]["choices"][0]["termination"] == "malformed"
 
 
 @pytest.mark.parametrize(
@@ -207,6 +226,25 @@ def test_unsupported_options_raise(kwargs: dict, match: str) -> None:
     with pytest.raises(NotImplementedError, match=match):
         client.chat.completions.create(messages=MESSAGES, **kwargs)
     assert sampler.calls == []
+
+
+def test_a_stop_sequence_of_the_caller_ends_a_response(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Only a renderer that stops on strings accepts a stop sequence of the caller.
+    client, sampler = make_client(["Hi there"], renderer="role_colon")
+    with caplog.at_level(logging.WARNING):
+        completion = client.chat.completions.create(messages=MESSAGES, stop=["END"])
+    assert sampler.calls[0].sampling_params.stop == ["\n\nUser:", "END"]
+    (choice,) = completion.choices
+    assert (choice.message.content, choice.finish_reason) == ("Hi there", "stop")
+    (sampled,) = completion.model_dump()["tinker"]["choices"]
+    # The record has the tokens that the model sampled, without an added end token.
+    assert sampled["token_ids"] == encode("Hi there", "role_colon")
+    # The model did not write its end token. Thus, the turn is not a complete turn
+    # for training, and the dataset builder does not train it by default.
+    assert sampled["termination"] == "malformed"
+    assert "did not parse" not in caplog.text
 
 
 def test_beta_endpoints_are_not_supported() -> None:
@@ -245,7 +283,7 @@ def test_unparseable_truncated_response_reports_length() -> None:
     client, _ = make_client(["a<|im_end|>b<|im_end|>"], stop_reason="length")
     completion = client.chat.completions.create(messages=MESSAGES)
     assert completion.choices[0].finish_reason == "length"
-    assert completion.model_dump()["tinker"]["choices"][0]["termination"] is None
+    assert completion.model_dump()["tinker"]["choices"][0]["termination"] == "malformed"
 
 
 @pytest.mark.parametrize(
@@ -285,7 +323,7 @@ def test_extra_body_warns_one_time_because_it_changes_nothing(
         client.chat.completions.create(messages=MESSAGES, extra_body=body)
         client.chat.completions.create(messages=MESSAGES, extra_body=body, extra_headers={"a": "b"})
     assert caplog.text.count("ignores extra_body (chat_template_kwargs)") == 1
-    assert "renderer_name" in caplog.text
+    assert "pass another renderer" in caplog.text
     assert "extra_headers" not in caplog.text
 
 
@@ -315,10 +353,9 @@ def slow_client(cls, **kwargs):
     sampler = SlowSamplingClient()
     client = cls(
         sampler,
-        fake_renderer("qwen3"),
+        make_renderer("qwen3"),
         model_name="m",
-        base_model="fake/qwen3",
-        renderer_name="qwen3",
+        base_model=BASE_MODELS["qwen3"],
         **kwargs,
     )
     return client, sampler

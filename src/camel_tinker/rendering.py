@@ -1,10 +1,14 @@
-"""Conversion between chat messages in the OpenAI format and tinker-cookbook renderers.
+"""Conversion between chat messages in the OpenAI format and the Tinker renderers.
 
 CAMEL agents use the OpenAI chat format. A Tinker model gets tokens that a
-tinker-cookbook :class:`~tinker_cookbook.renderers.Renderer` makes. All code that
-changes one into the other is in this module. Thus, the native transport
-(inference) and the trainer render a conversation with the same code. If the two
-were different, the trained model would be worse, and no error would tell you.
+renderer of the ``tml-renderers`` package makes. All code that changes one into
+the other is in this module. Thus, the native transport (inference) and the
+trainer render a conversation with the same code. If the two were different, the
+trained model would be worse, and no error would tell you.
+
+This module is also the only module of camel-tinker that imports the renderers
+and the tinker-cookbook conversion. If these packages change, the changes are
+necessary only here.
 """
 
 from __future__ import annotations
@@ -20,34 +24,51 @@ from typing import Any, NamedTuple
 import tinker
 import torch
 from tinker_cookbook import model_info
-from tinker_cookbook.renderers import (
+from tinker_cookbook.messages import (
     Message,
-    Renderer,
     TextPart,
     ThinkingPart,
     ToolCall,
     ToolSpec,
     TrainOnWhat,
-    get_renderer,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.parsing import finished_parts, parse_reply, with_end_token
+from tinker_cookbook.third_party.tml_renderers_compat import (
+    conversation_prefix_with_tools,
+    tinker_messages_to_message_list,
+    tinker_messages_to_sft_message_list,
+)
+from tml_renderers import renderers as renderer_presets
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.parse_errors import EmptyResponseError, ParseError
+from tml_renderers.renderer import Parser, Renderer
 
 __all__ = [
+    "MALFORMED",
     "REASONING_SENT_KEY",
     "SAMPLED_KEY",
+    "STOP_SEQUENCE",
     "TRAINABLE_KEY",
     "CheckedExample",
     "ConversionError",
     "OpenAIMessage",
     "OpenAITool",
+    "ParsedCompletion",
+    "Parser",
+    "Renderer",
+    "RendererConfig",
     "assistant_signature",
     "conversation_to_checked_examples",
     "conversation_to_examples",
+    "describe_renderer",
     "load_renderer",
+    "parse_completion",
     "prompt_fingerprint",
+    "render_prompt",
+    "renderer_config",
     "renderer_message_to_openai",
-    "resolve_renderer_name",
     "split_reasoning",
+    "stop_sequences",
     "strip_reasoning",
     "to_renderer_messages",
     "tool_specs_from_openai",
@@ -59,14 +80,29 @@ OpenAIMessage = dict[str, Any]
 OpenAITool = dict[str, Any]
 """A tool definition in OpenAI Chat Completions format (``{"type": "function", ...}``)."""
 
+RendererConfig = dict[str, str | int | float | bool | None]
+"""The settings of a renderer, as its ``to_config()`` method gives them.
+
+The dict has the class name of the renderer, each argument of its constructor,
+and a version number, for example ``{"renderer": "Qwen35", "enable_thinking":
+True, "strip_thinking_from_history": True, "config_version": 1}``. JSON can
+contain it. camel-tinker uses it as the identity of a renderer: the records
+contain it, and :func:`load_renderer` makes the same renderer from it again."""
+
+STOP_SEQUENCE = "stop_sequence"
+"""The ``termination`` of a response that the model completed with its end token."""
+
+MALFORMED = "malformed"
+"""The ``termination`` of a response that has no end token or that does not parse."""
+
 TRAINABLE_KEY = "trainable"
 """An optional boolean key on assistant messages. ``False`` removes the turn from the loss."""
 
 SAMPLED_KEY = "tinker_sampled"
 """An optional key on assistant messages. It contains the token IDs that the model sampled.
 
-Its value is a dict with ``token_ids``, ``base_model``, ``renderer``, and
-``signature`` (see :func:`assistant_signature`). If the record has
+Its value is a dict with ``token_ids``, ``base_model``, ``renderer`` (a
+:data:`RendererConfig`), and ``signature`` (see :func:`assistant_signature`). If the record has
 ``prompt_sha256``, the dict has it also (see :func:`prompt_fingerprint`). The
 dataset builder sets the key from the records of the native transport."""
 
@@ -87,44 +123,99 @@ class ConversionError(ValueError):
     """The format of the renderer cannot contain a message or a tool."""
 
 
-def resolve_renderer_name(base_model: str, renderer_name: str | None = None) -> str:
-    """Return the renderer name to use for ``base_model``.
+def renderer_config(renderer: Renderer) -> RendererConfig:
+    """Return the settings of ``renderer`` as a dict that JSON can contain.
+
+    Args:
+        renderer: A renderer of the ``tml-renderers`` package.
+
+    Returns:
+        The class name, each constructor argument, and the version of the
+        settings. :func:`load_renderer` makes the same renderer from the dict.
+    """
+    return dict(renderer.to_config())
+
+
+def describe_renderer(config: object) -> str:
+    """Return a short text for a renderer config, for logs and for the plan.
+
+    Args:
+        config: A :data:`RendererConfig`. A value of another type gives its ``repr``.
+            Records of camel-tinker 0.2 contain a renderer name, which is a string.
+
+    Returns:
+        For example ``"Qwen35(strip_thinking_from_history=True, enable_thinking=True)"``.
+    """
+    if not isinstance(config, Mapping):
+        return repr(config)
+    arguments = ", ".join(
+        f"{key}={value!r}"
+        for key, value in config.items()
+        if key not in ("renderer", "config_version")
+    )
+    return f"{config.get('renderer', 'renderer')}({arguments})"
+
+
+def load_renderer(
+    base_model: str, renderer: Renderer | Mapping[str, Any] | None = None
+) -> Renderer:
+    """Return the renderer to use for ``base_model``.
+
+    A renderer contains its tokenizer. Thus, this function needs no download and
+    no Tinker key.
 
     Args:
         base_model: A Tinker base model name, for example ``"Qwen/Qwen3.5-4B"``.
-        renderer_name: A renderer name. If you give it, the function returns it
-            without a change.
+        renderer: One of these:
+
+            * ``None``: the function returns the default renderer of the model.
+            * A :data:`RendererConfig`, for example ``TrainResult.renderer_config``:
+              the function makes the renderer that has these settings.
+            * A renderer, for example
+              ``tml_renderers.renderers.Qwen35.disable_thinking()``: the function
+              returns it without a change.
 
     Returns:
-        ``renderer_name`` if you give it. If not, the renderer that tinker-cookbook
-        recommends for the model.
+        A renderer of the ``tml-renderers`` package.
+
+    Raises:
+        ValueError: If ``renderer`` is ``None`` and the model has no default
+            renderer, or if the config is not a correct renderer config.
+        TypeError: If ``renderer`` is a string. camel-tinker 0.2 used renderer
+            names. The renderers of ``tml-renderers`` have no names.
     """
-    if renderer_name:
-        return renderer_name
-    # tinker-cookbook 0.9 gives this function through a module ``__getattr__``, so a
-    # type checker sees ``Any``. The annotation keeps the type.
-    recommended: str = model_info.get_recommended_renderer_name(base_model)
-    return recommended
+    if isinstance(renderer, str):
+        raise TypeError(
+            f"renderer names such as {renderer!r} are not supported; pass a renderer of "
+            "tml_renderers.renderers, for example Qwen35.disable_thinking(), or a renderer config"
+        )
+    if renderer is None:
+        try:
+            return model_info.get_default_renderer(base_model)
+        except ValueError as exc:
+            raise ValueError(
+                f"{base_model!r} has no default renderer in tml-renderers; "
+                "pass a renderer of tml_renderers.renderers as renderer="
+            ) from exc
+    if isinstance(renderer, Mapping):
+        return renderer_presets.from_config(renderer)
+    return renderer
 
 
-def load_renderer(base_model: str, renderer_name: str | None = None) -> Renderer:
-    """Load the tokenizer for ``base_model`` and make its renderer.
-
-    At the first use, the tokenizer comes from the Hugging Face Hub. This download
-    is free and does not need a Tinker key. tinker-cookbook keeps the tokenizer in
-    a cache.
-
-    Args:
-        base_model: A Tinker base model name, for example ``"Qwen/Qwen3.5-4B"``.
-        renderer_name: The renderer to use. The default is the renderer that
-            tinker-cookbook recommends for the model.
+def stop_sequences(renderer: Renderer) -> list[int] | list[str]:
+    """Return the stop sequences of ``renderer`` as a list.
 
     Returns:
-        A tinker-cookbook renderer.
+        Token IDs or strings. Most renderers stop on the ID of their end token.
     """
-    name = resolve_renderer_name(base_model, renderer_name)
-    tokenizer = get_tokenizer(base_model)
-    return get_renderer(name, tokenizer, model_name=base_model)
+    stop = renderer.stop()
+    if stop is None:
+        return []
+    if isinstance(stop, str):
+        return [stop]
+    if all(isinstance(item, str) for item in stop):
+        return [str(item) for item in stop]
+    return [int(item) for item in stop]
 
 
 def tool_specs_from_openai(tools: Sequence[Mapping[str, Any]]) -> list[ToolSpec]:
@@ -134,7 +225,7 @@ def tool_specs_from_openai(tools: Sequence[Mapping[str, Any]]) -> list[ToolSpec]
         tools: Tools in the OpenAI format, as CAMEL sends them.
 
     Returns:
-        One :class:`~tinker_cookbook.renderers.ToolSpec` for each tool.
+        One :class:`~tinker_cookbook.messages.ToolSpec` for each tool.
 
     Raises:
         ConversionError: If a tool is not a function tool or has no name.
@@ -256,18 +347,15 @@ def _tool_calls_of(message: Mapping[str, Any]) -> list[ToolCall]:
 def to_renderer_messages(
     messages: Sequence[Mapping[str, Any]],
     tools: Sequence[Mapping[str, Any]] | None,
-    renderer: Renderer,
 ) -> list[Message]:
-    """Change a conversation in the OpenAI format into renderer messages.
+    """Change a conversation in the OpenAI format into tinker-cookbook messages.
 
     These rules apply:
 
-    * If there are tools, ``renderer.create_conversation_prefix_with_tools`` makes
-      the start of the conversation. It puts the tool definitions and the text of
-      the first system message together. This is the tinker-cookbook form of a tool
-      declaration. It contains the function object only. It does not contain the
-      OpenAI ``{"type": "function"}`` wrapper or ``strict``. Inference and training
-      use the same form.
+    * If there are tools, a ``tool_declare`` message is the start of the
+      conversation. The text of the first system message follows it. The renderer
+      writes the declaration in the format of its model. Inference and training use
+      the same form.
     * If there are no tools, the first system message stays as it is.
     * The ``reasoning_content`` of an assistant message becomes a thinking part.
     * A tool result gets its function name from the tool call that has the same ID.
@@ -276,16 +364,13 @@ def to_renderer_messages(
     Args:
         messages: Messages in the OpenAI format.
         tools: Tool definitions in the OpenAI format, or ``None``.
-        renderer: The renderer that makes the tokens from the result.
 
     Returns:
-        Messages for ``renderer.build_generation_prompt`` or
-        ``renderer.build_supervised_example``.
+        Messages for :func:`render_prompt` and for the tinker-cookbook conversion.
 
     Raises:
-        ConversionError: If the renderer cannot express a part of a message.
-            Examples are images, unknown roles, malformed tool calls, and tools
-            with a renderer that has no format for tool calls.
+        ConversionError: If a message has a part that camel-tinker does not
+            support. Examples are images, unknown roles, and malformed tool calls.
     """
     remaining = list(messages)
     converted: list[Message] = []
@@ -296,17 +381,9 @@ def to_renderer_messages(
         remaining = remaining[1:]
 
     if tools:
-        try:
-            converted.extend(
-                renderer.create_conversation_prefix_with_tools(
-                    tool_specs_from_openai(tools), system_prompt or ""
-                )
-            )
-        except NotImplementedError as exc:
-            raise ConversionError(
-                f"renderer {type(renderer).__name__} has no tool-calling format; "
-                "use a model and renderer that support tools"
-            ) from exc
+        converted.extend(
+            conversation_prefix_with_tools(tool_specs_from_openai(tools), system_prompt or "")
+        )
     elif system_prompt is not None:
         converted.append(Message(role="system", content=system_prompt))
 
@@ -356,19 +433,150 @@ def _assistant_to_renderer(message: Mapping[str, Any], tool_names: dict[str, str
     return result
 
 
-def renderer_message_to_openai(message: Message) -> OpenAIMessage:
-    """Change a parsed assistant message from a renderer into the OpenAI format.
+def render_prompt(
+    renderer: Renderer,
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None,
+) -> tuple[tinker.ModelInput, Parser]:
+    """Make the prompt for the next assistant turn of a conversation.
+
+    The native transport calls this function for each request. The trainer calls
+    it for each example that has sampled tokens. Thus, the two get the same prompt
+    for the same conversation.
+
+    Args:
+        renderer: The renderer of the model.
+        messages: The conversation in the OpenAI format.
+        tools: Tool definitions in the OpenAI format, or ``None``.
+
+    Returns:
+        ``(prompt, parser)``. ``parser`` reads the response to this prompt (see
+        :func:`parse_completion`).
+
+    Raises:
+        ConversionError: If the renderer cannot express a part of the
+            conversation. Examples are images, unknown roles, malformed tool
+            calls, and tools with a renderer that has no format for tool calls.
+    """
+    rendered = to_renderer_messages(messages, tools)
+    try:
+        spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(rendered))
+        return tml_tinker.token_spans_to_tinker_model_input(spans), parser
+    except (TypeError, ValueError) as exc:
+        raise ConversionError(
+            f"{describe_renderer(renderer.to_config())} cannot render the conversation: {exc}"
+        ) from exc
+
+
+class ParsedCompletion(NamedTuple):
+    """One response of the model, parsed.
+
+    Attributes:
+        message: The assistant message in the OpenAI format.
+        termination: :data:`STOP_SEQUENCE` if the sampled tokens end with the end
+            token of the renderer and the response parsed. If not,
+            :data:`MALFORMED`.
+        unparsed_tool_calls: The number of tool calls that did not parse. Their
+            text is in the content of ``message``.
+    """
+
+    message: OpenAIMessage
+    termination: str
+    unparsed_tool_calls: int
+
+
+def parse_completion(
+    renderer: Renderer,
+    parser: Parser,
+    tokens: Sequence[int],
+    *,
+    used_call_ids: Sequence[str] = (),
+    add_end_token: bool = False,
+) -> ParsedCompletion:
+    """Parse the tokens that the model sampled into an assistant message.
+
+    The function does not raise an error for a response that does not parse. All
+    text that the model wrote stays in the message:
+
+    * A response without the end token (for example, a response that stopped at
+      ``max_tokens``) gives its decoded text as the content.
+    * A tool call that does not parse stays as text in the content.
+    * If the parser stops at a part that is not in the correct sequence (for
+      example, text after a tool call), the parts before it stay as they are. The
+      text of the other parts goes to the end of the content.
+
+    Args:
+        renderer: The renderer that made the prompt.
+        parser: The parser that :func:`render_prompt` returned with the prompt.
+        tokens: The sampled token IDs.
+        used_call_ids: The tool call IDs that the conversation has already (see
+            :func:`renderer_message_to_openai`).
+        add_end_token: Put the end token of the renderer after ``tokens`` before
+            the function parses them. Use it if a stop sequence of the caller
+            completed the response. The parser reads only a response that has the
+            end token. The termination of such a response is :data:`MALFORMED`,
+            because the model did not write the end token.
+
+    Returns:
+        The message, with the data about how the response ended.
+    """
+    sampled = [int(token) for token in tokens]
+    readable = with_end_token(renderer, sampled) if add_end_token else sampled
+    # If the function added the end token, the model did not write it.
+    termination = STOP_SEQUENCE if len(readable) == len(sampled) else MALFORMED
+    unread = ""
+    try:
+        reply = parse_reply(parser, readable)
+    except ValueError as exc:
+        partial = finished_parts(renderer, readable, exc)
+        if partial is None:
+            logger.debug("a response did not parse (%s); its text stays as the content", exc)
+            text = str(renderer.tokenizer.decode(sampled))
+            return ParsedCompletion({"role": "assistant", "content": text}, MALFORMED, 0)
+        reply = partial
+        # A response that is only the end token is complete. In all other cases, the
+        # parser did not read a part of the response.
+        if not (isinstance(exc, ParseError) and isinstance(exc.kind, EmptyResponseError)):
+            termination = MALFORMED
+            if not partial.get("unparsed_tool_calls"):
+                # tinker-cookbook gives the unread text only as an unparsed tool call.
+                # For a part that is not in the correct sequence, it gives nothing.
+                unread = _unread_text(renderer, readable, exc)
+    unparsed = len(reply.get("unparsed_tool_calls", []))
+    message = renderer_message_to_openai(reply, used_call_ids=used_call_ids)
+    if unread:
+        message["content"] = "\n".join(
+            part for part in (message["content"].rstrip("\n"), unread) if part
+        )
+    return ParsedCompletion(message, termination, unparsed)
+
+
+def _unread_text(renderer: Renderer, tokens: Sequence[int], error: ValueError) -> str:
+    """Return the text of the tokens that the parser did not read, without the end token."""
+    completed = getattr(error, "completed", None) or []
+    rest = list(tokens[sum(count for _, count in completed) :])
+    if rest and rest[-1] in stop_sequences(renderer):
+        rest = rest[:-1]
+    return str(renderer.tokenizer.decode(rest)).strip()
+
+
+def renderer_message_to_openai(
+    message: Message, *, used_call_ids: Sequence[str] = ()
+) -> OpenAIMessage:
+    """Change a parsed assistant message into the OpenAI format.
 
     These rules apply:
 
     * Thinking parts become ``reasoning_content``.
-    * A tool call without an ID gets a new ID, because CAMEL uses the ID to connect
-      a tool result to its call.
-    * A tool call that the renderer could not parse stays as text in ``content``.
+    * A tool call keeps the ID that the parser gives. If the call has no ID, or if
+      the conversation has this ID already, the call gets a new ID. CAMEL uses the
+      ID to connect a tool result to its call. Thus, each ID must occur one time.
+    * A tool call that the parser could not read stays as text in ``content``.
       Thus, all text that the model wrote stays in the message.
 
     Args:
-        message: A message that ``renderer.parse_response`` returned.
+        message: A message that the tinker-cookbook parsing functions returned.
+        used_call_ids: The tool call IDs that the conversation has already.
 
     Returns:
         An assistant message in the OpenAI format.
@@ -386,14 +594,20 @@ def renderer_message_to_openai(message: Message) -> OpenAIMessage:
                 thoughts.append(part["thinking"])
     text = "".join(texts)
 
-    tool_calls = [
-        {
-            "id": call.id or f"call_{uuid.uuid4().hex[:24]}",
-            "type": "function",
-            "function": {"name": call.function.name, "arguments": call.function.arguments},
-        }
-        for call in message.get("tool_calls", [])
-    ]
+    used = set(used_call_ids)
+    tool_calls = []
+    for call in message.get("tool_calls", []):
+        call_id = call.id
+        if not call_id or call_id in used:
+            call_id = f"call_{uuid.uuid4().hex[:24]}"
+        used.add(call_id)
+        tool_calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": call.function.name, "arguments": call.function.arguments},
+            }
+        )
     unparsed = [call.raw_text for call in message.get("unparsed_tool_calls", [])]
     if tool_calls:
         # Chat templates put one separator between text and the first call;
@@ -445,7 +659,7 @@ def assistant_signature(message: Mapping[str, Any], *, include_reasoning: bool =
 
 
 def _sampled_tokens(
-    message: Mapping[str, Any], *, base_model: str | None, renderer_name: str | None
+    message: Mapping[str, Any], *, base_model: str | None, renderer: RendererConfig
 ) -> list[int] | None:
     """Return the token IDs that the model sampled for ``message``, if they still apply.
 
@@ -456,15 +670,15 @@ def _sampled_tokens(
     sampled = message.get(SAMPLED_KEY)
     if not isinstance(sampled, Mapping):
         return None
-    if base_model is None or renderer_name is None:
+    if base_model is None:
         return None
-    if sampled.get("base_model") != base_model or sampled.get("renderer") != renderer_name:
+    if sampled.get("base_model") != base_model or sampled.get("renderer") != renderer:
         logger.warning(
-            "sampled tokens come from %s/%s, not %s/%s; re-rendering the turn instead",
+            "sampled tokens come from %s with %s, not %s with %s; re-rendering the turn instead",
             sampled.get("base_model"),
-            sampled.get("renderer"),
+            describe_renderer(sampled.get("renderer")),
             base_model,
-            renderer_name,
+            describe_renderer(renderer),
         )
         return None
     if sampled.get("signature") != assistant_signature(message, include_reasoning=True):
@@ -504,7 +718,6 @@ def conversation_to_examples(
     renderer: Renderer,
     *,
     base_model: str | None = None,
-    renderer_name: str | None = None,
 ) -> list[tuple[tinker.ModelInput, torch.Tensor]]:
     """Render a conversation into supervised examples, with loss on the assistant turns.
 
@@ -512,16 +725,16 @@ def conversation_to_examples(
     prompt that the model saw for that turn, then the turn. Only the tokens of the
     turn have a weight that is not zero.
 
-    ``renderer.build_generation_prompt`` makes the prompt from the history, as the
-    native transport makes it at inference. Earlier assistant turns lose their
-    reasoning, because CAMEL does not send it back to the model. A turn with
+    :func:`render_prompt` makes the prompt from the history, as the native
+    transport makes it at inference. Earlier assistant turns lose their reasoning,
+    because CAMEL does not send it back to the model. A turn with
     ``"reasoning_sent": True`` keeps its reasoning.
 
     The turn comes from the token IDs that the model sampled, if the message has
-    them and they agree with ``base_model`` and ``renderer_name``. The native
-    transport records these IDs. This prevents a difference that a second
-    tokenization can cause. If the message has no such IDs,
-    ``renderer.build_supervised_examples`` renders the turn again from its text.
+    them and they agree with ``base_model`` and with the settings of ``renderer``.
+    The native transport records these IDs. This prevents a difference that a
+    second tokenization can cause. If the message has no such IDs, the renderer
+    renders the turn again from its text (``render_for_sft``).
 
     One example for each turn costs more tokens than one sequence for a full
     conversation. But it gives the same prompt as inference for each renderer. This
@@ -532,18 +745,17 @@ def conversation_to_examples(
             ``"trainable": False`` gets no loss.
         tools: Tool definitions in the OpenAI format, or ``None``.
         renderer: The renderer that the model uses at inference.
-        base_model: The base model of the tokenizer of ``renderer``. The function
+        base_model: The base model that sampled the conversation. The function
             needs it to use the sampled tokens.
-        renderer_name: The registry name of ``renderer``. The function needs it to
-            use the sampled tokens.
 
     Returns:
-        ``(model_input, weights)`` pairs, as ``build_supervised_example`` of
-        tinker-cookbook returns them.
+        ``(model_input, weights)`` pairs. The tokens are not yet divided into input
+        and target. ``datum_from_model_input_weights`` of tinker-cookbook does that.
+
+    Raises:
+        ConversionError: If the renderer cannot express a part of the conversation.
     """
-    checked = conversation_to_checked_examples(
-        messages, tools, renderer, base_model=base_model, renderer_name=renderer_name
-    )
+    checked = conversation_to_checked_examples(messages, tools, renderer, base_model=base_model)
     return [(example.model_input, example.weights) for example in checked]
 
 
@@ -553,7 +765,6 @@ def conversation_to_checked_examples(
     renderer: Renderer,
     *,
     base_model: str | None = None,
-    renderer_name: str | None = None,
 ) -> list[CheckedExample]:
     """Do the work of :func:`conversation_to_examples` and compare with inference.
 
@@ -568,6 +779,7 @@ def conversation_to_checked_examples(
     Returns:
         One :class:`CheckedExample` for each example.
     """
+    config = renderer_config(renderer)
     examples: list[CheckedExample] = []
     for index, message in enumerate(messages):
         if message.get("role") != "assistant" or message.get(TRAINABLE_KEY, True) is False:
@@ -578,11 +790,9 @@ def conversation_to_checked_examples(
             else dict(m)
             for m in messages[:index]
         ]
-        tokens = _sampled_tokens(message, base_model=base_model, renderer_name=renderer_name)
+        tokens = _sampled_tokens(message, base_model=base_model, renderer=config)
         if tokens is not None:
-            prompt = renderer.build_generation_prompt(
-                to_renderer_messages(history, tools, renderer)
-            )
+            prompt, _ = render_prompt(renderer, history, tools)
             recorded = message[SAMPLED_KEY].get("prompt_sha256")
             model_input = tinker.ModelInput(
                 chunks=[*prompt.chunks, tinker.EncodedTextChunk(tokens=tokens)]
@@ -591,11 +801,30 @@ def conversation_to_checked_examples(
             exact = recorded == prompt_fingerprint(prompt) if recorded else None
             examples.append(CheckedExample(model_input, weights, exact))
             continue
-        rendered = to_renderer_messages([*history, message], tools, renderer)
         examples.extend(
             CheckedExample(model_input, weights, None)
-            for model_input, weights in renderer.build_supervised_examples(
-                rendered, train_on_what=TrainOnWhat.LAST_ASSISTANT_MESSAGE
-            )
+            for model_input, weights in _rerendered_examples(renderer, [*history, message], tools)
         )
     return examples
+
+
+def _rerendered_examples(
+    renderer: Renderer,
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None,
+) -> list[tuple[tinker.ModelInput, torch.Tensor]]:
+    """Render a conversation from its text, with loss on its last assistant turn."""
+    rendered = to_renderer_messages(messages, tools)
+    try:
+        conversation = tinker_messages_to_sft_message_list(
+            rendered, TrainOnWhat.LAST_ASSISTANT_MESSAGE
+        )
+        pairs = [
+            tml_tinker.training_example_to_tinker_model_input_and_weights(example)
+            for example in renderer.render_for_sft(conversation)
+        ]
+    except (TypeError, ValueError) as exc:
+        raise ConversionError(
+            f"{describe_renderer(renderer.to_config())} cannot render the conversation: {exc}"
+        ) from exc
+    return [(model_input, torch.tensor(weights)) for model_input, weights in pairs]

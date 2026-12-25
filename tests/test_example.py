@@ -1,6 +1,5 @@
 """Run examples/minimal_loop.py end to end with fakes instead of Tinker."""
 
-import dataclasses
 import importlib.util
 import json
 import sys
@@ -12,10 +11,11 @@ import pytest
 
 from camel_tinker import create_tinker_model, train
 
-from .fakes import FakeSamplingClient, FakeServiceClient, fake_renderer
+from .fakes import BASE_MODELS, FakeSamplingClient, FakeServiceClient
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "minimal_loop.py"
-RENDERER = "qwen3_instruct"
+# The scripts below have no reasoning. The default renderer of this model does not think.
+BASE_MODEL = BASE_MODELS["qwen3_instruct"]
 
 
 def call(name: str, a: int, b: int) -> str:
@@ -54,25 +54,19 @@ def test_minimal_loop_runs_trains_reloads_and_asks(
     services: list[FakeServiceClient] = []
 
     def fake_create(model: str, **kwargs: Any):
-        kwargs.update(
-            base_model="fake/qwen3",
-            renderer_name=RENDERER,
-            renderer=fake_renderer(RENDERER),
-            sampling_client=FakeSamplingClient(scripts.pop(0)),
-        )
+        kwargs["sampling_client"] = FakeSamplingClient(scripts.pop(0))
         return create_tinker_model(model, **kwargs)
 
     def fake_train(conversations, config, **kwargs: Any):
         services.append(FakeServiceClient())
-        config = dataclasses.replace(config, renderer_name=RENDERER)
         if not kwargs.get("dry_run"):
             kwargs["service_client"] = services[-1]
-        return train(conversations, config, renderer=fake_renderer(RENDERER), **kwargs)
+        return train(conversations, config, **kwargs)
 
     monkeypatch.setattr(module, "create_tinker_model", fake_create)
     monkeypatch.setattr(module, "train", fake_train)
     monkeypatch.setenv("TINKER_API_KEY", "dummy")
-    monkeypatch.setenv("TINKER_BASE_MODEL", "fake/qwen3")
+    monkeypatch.setenv("TINKER_BASE_MODEL", BASE_MODEL)
     monkeypatch.setattr(sys, "argv", ["minimal_loop.py", "--train", "--out", str(tmp_path)])
 
     module.main()
@@ -81,6 +75,7 @@ def test_minimal_loop_runs_trains_reloads_and_asks(
     assert "[run 0] What is 17 + 25? -> '42'" in out
     assert "[run 3] What is 250 + 250 * 2? -> '750'" in out
     assert "Plan: 4 conversations" in out
+    assert "10 of 10 examples are exact, 0 have a different prompt." in out
     assert "Checkpoint: tinker://fake-run/sampler_weights/camel-tinker-" in out
     assert "[tuned] What is 13 * 11 + 4? -> '147'" in out
     assert (tmp_path / "trajectories.jsonl").exists()

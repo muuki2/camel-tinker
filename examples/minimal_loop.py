@@ -185,7 +185,8 @@ def main() -> None:
         result.sampler_path,
         transport=args.transport,
         base_model=result.base_model,
-        renderer_name=result.renderer_name,
+        # For the openai transport, the Tinker server renders. It takes no renderer.
+        renderer=result.renderer_config if args.transport == "native" else None,
         model_config_dict=request_defaults,
     )
     response = make_agent(tuned).step(FINAL_QUESTION)

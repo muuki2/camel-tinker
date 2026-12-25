@@ -29,7 +29,7 @@ from camel_tinker.rendering import (
 )
 
 from .agent_helpers import QUESTION, SYSTEM_PROMPT, add
-from .fakes import FakeSamplingClient, decode, encode, fake_renderer
+from .fakes import BASE_MODELS, FakeSamplingClient, decode, encode, make_renderer
 
 CALL = '<tool_call>\n{"name": "add", "arguments": {"a": 2, "b": 3}}\n</tool_call><|im_end|>'
 CALL_2 = '<tool_call>\n{"name": "add", "arguments": {"a": 5, "b": 10}}\n</tool_call><|im_end|>'
@@ -64,7 +64,7 @@ SCRIPTS = {
         CALL_2,
         "Now it is 15.<|im_end|>",
     ],
-    # The renderer that tinker-cookbook recommends for Qwen/Qwen3.5-4B.
+    # The default renderer of Qwen/Qwen3.5-4B.
     "qwen3_5": [
         f"I should call add.\n</think>\n\n{XML_CALL}",
         "The tool returned 5.\n</think>\n\nThe answer is 5.<|im_end|>",
@@ -77,26 +77,30 @@ SCRIPTS = {
         XML_CALL_2,
         "Now it is 15.<|im_end|>",
     ],
-    # The renderer that tinker-cookbook recommends for Qwen/Qwen3.8-27B. The Qwen4
-    # renderer is not here: it needs its own tokenizer, which is a download.
-    "qwen3_8_xhigh_reasoning": [
+    # The default renderer of Qwen/Qwen3.8-27B.
+    "qwen3_8": [
         f"I should call add.\n</think>\n\n{XML_CALL}",
         "The tool returned 5.\n</think>\n\nThe answer is 5.<|im_end|>",
         f"Add 10 to 5.\n</think>\n\n{XML_CALL_2}",
         "The tool returned 15.\n</think>\n\nNow it is 15.<|im_end|>",
+    ],
+    # The default renderer of Qwen/Qwen4-35B-A3B. Its think block has no newlines.
+    "qwen4": [
+        f"I should call add.</think>{XML_CALL}",
+        "The tool returned 5.</think>The answer is 5.<|im_end|>",
+        f"Add 10 to 5.</think>{XML_CALL_2}",
+        "The tool returned 15.</think>Now it is 15.<|im_end|>",
     ],
 }
 
 
 def run_agent(renderer_name: str, tmp_path: Path):
     """Two questions to one tool-using agent: four model calls, two of them tool calls."""
-    sampler = FakeSamplingClient(SCRIPTS[renderer_name])
+    sampler = FakeSamplingClient(SCRIPTS[renderer_name], renderer=renderer_name)
     recorder = TrajectoryRecorder(tmp_path / "t.jsonl", run_id="run")
     model = create_tinker_model(
-        "fake/qwen3",
-        base_model="fake/qwen3",
-        renderer_name=renderer_name,
-        renderer=fake_renderer(renderer_name),
+        BASE_MODELS[renderer_name],
+        renderer=make_renderer(renderer_name),
         sampling_client=sampler,
         recorder=recorder,
     )
@@ -122,9 +126,8 @@ def test_training_examples_equal_inference_prompts_plus_sampled_tokens(
     examples = conversation_to_examples(
         conversation.messages,
         conversation.tools,
-        fake_renderer(renderer_name),
-        base_model="fake/qwen3",
-        renderer_name=renderer_name,
+        make_renderer(renderer_name),
+        base_model=BASE_MODELS[renderer_name],
     )
     assert len(examples) == len(sampler.calls) == 4
 
@@ -132,31 +135,20 @@ def test_training_examples_equal_inference_prompts_plus_sampled_tokens(
         examples, sampler.calls, SCRIPTS[renderer_name], strict=True
     ):
         prompt = call.prompt.to_ints()
-        sampled = encode(sampled_text)
+        sampled = encode(sampled_text, renderer_name)
         assert model_input.to_ints() == prompt + sampled
         assert weights.tolist() == [0.0] * len(prompt) + [1.0] * len(sampled)
 
 
-@pytest.mark.parametrize(
-    "renderer_name",
-    [
-        "qwen3_disable_thinking",
-        "qwen3_instruct",
-        "qwen3_5",
-        "qwen3_5_disable_thinking",
-        "qwen3_8_xhigh_reasoning",
-    ],
-)
-def test_rerendering_from_text_matches_too_for_renderers_without_known_drift(
-    renderer_name: str, tmp_path: Path
-) -> None:
+@pytest.mark.parametrize("renderer_name", sorted(SCRIPTS))
+def test_rerendering_from_text_matches_too(renderer_name: str, tmp_path: Path) -> None:
     """Without sampled tokens (the openai transport), turns are re-rendered from text."""
     sampler, conversation = run_agent(renderer_name, tmp_path)
     for message in conversation.messages:
         message.pop(SAMPLED_KEY, None)
 
     examples = conversation_to_examples(
-        conversation.messages, conversation.tools, fake_renderer(renderer_name)
+        conversation.messages, conversation.tools, make_renderer(renderer_name)
     )
     for (model_input, weights), call, sampled_text in zip(
         examples, sampler.calls, SCRIPTS[renderer_name], strict=True
@@ -164,7 +156,7 @@ def test_rerendering_from_text_matches_too_for_renderers_without_known_drift(
         prompt = call.prompt.to_ints()
         tokens = model_input.to_ints()
         assert tokens[: len(prompt)] == prompt
-        assert decode(tokens[len(prompt) :]) == sampled_text
+        assert decode(tokens[len(prompt) :], renderer_name) == sampled_text
         assert weights.tolist() == [0.0] * len(prompt) + [1.0] * (len(tokens) - len(prompt))
 
 
@@ -173,15 +165,10 @@ TWO_ROUNDS = [CALL, CALL_2, "It is 15.<|im_end|>", "It is still 15.<|im_end|>"]
 
 
 def run_two_round_agent(tmp_path: Path):
-    sampler = FakeSamplingClient(TWO_ROUNDS)
+    sampler = FakeSamplingClient(TWO_ROUNDS, renderer="qwen3_instruct")
     recorder = TrajectoryRecorder(tmp_path / "t.jsonl", run_id="run")
     model = create_tinker_model(
-        "fake/qwen3",
-        base_model="fake/qwen3",
-        renderer_name="qwen3_instruct",
-        renderer=fake_renderer("qwen3_instruct"),
-        sampling_client=sampler,
-        recorder=recorder,
+        BASE_MODELS["qwen3_instruct"], sampling_client=sampler, recorder=recorder
     )
     agent = ChatAgent(system_message=SYSTEM_PROMPT, model=model, tools=[FunctionTool(add)])
     with recorder.tag(agent_id="calculator"):
@@ -193,7 +180,7 @@ def run_two_round_agent(tmp_path: Path):
 def test_training_stays_exact_when_camel_reorders_the_history(tmp_path: Path) -> None:
     """Whatever order CAMEL sends, each call is trained with the prompt the model saw."""
     sampler, conversations = run_two_round_agent(tmp_path)
-    renderer = fake_renderer("qwen3_instruct")
+    renderer = make_renderer("qwen3_instruct")
     trained = [
         model_input.to_ints()
         for conversation in conversations
@@ -201,12 +188,11 @@ def test_training_stays_exact_when_camel_reorders_the_history(tmp_path: Path) ->
             conversation.messages,
             conversation.tools,
             renderer,
-            base_model="fake/qwen3",
-            renderer_name="qwen3_instruct",
+            base_model=BASE_MODELS["qwen3_instruct"],
         )
     ]
     seen = [
-        call.prompt.to_ints() + encode(text)
+        call.prompt.to_ints() + encode(text, "qwen3_instruct")
         for call, text in zip(sampler.calls, TWO_ROUNDS, strict=True)
     ]
     assert sorted(trained) == sorted(seen)
@@ -229,9 +215,11 @@ def test_a_step_with_two_tool_rounds_stays_one_conversation(tmp_path: Path) -> N
 
 def plan_for(conversations: list, renderer_name: str):
     config = TrainConfig(
-        base_model="fake/qwen3", renderer_name=renderer_name, max_train_tokens=1_000_000
+        base_model=BASE_MODELS[renderer_name],
+        renderer=make_renderer(renderer_name),
+        max_train_tokens=1_000_000,
     )
-    return train(conversations, config, dry_run=True, renderer=fake_renderer(renderer_name)).plan
+    return train(conversations, config, dry_run=True).plan
 
 
 @pytest.mark.parametrize("renderer_name", sorted(SCRIPTS))
@@ -278,15 +266,12 @@ def test_reasoning_that_a_caller_sends_back_stays_in_the_training_prompt(tmp_pat
     """CAMEL drops earlier reasoning. A caller that keeps it must be trained the same way."""
     renderer_name = "qwen3_5_preserve_thinking"
     script = ["Add them.\n</think>\n\nFive.<|im_end|>", "One more.\n</think>\n\nSix.<|im_end|>"]
-    sampler = FakeSamplingClient(script)
+    sampler = FakeSamplingClient(script, renderer=renderer_name)
     recorder = TrajectoryRecorder(tmp_path / "t.jsonl")
+    base_model = BASE_MODELS[renderer_name]
     client = recorder.wrap(
         TinkerChatClient(
-            sampler,
-            fake_renderer(renderer_name),
-            model_name="fake/qwen3",
-            base_model="fake/qwen3",
-            renderer_name=renderer_name,
+            sampler, make_renderer(renderer_name), model_name=base_model, base_model=base_model
         ),
         transport="native",
     )
@@ -298,17 +283,17 @@ def test_reasoning_that_a_caller_sends_back_stays_in_the_training_prompt(tmp_pat
         {"role": "user", "content": "And plus 1?"},
     ]
     client.chat.completions.create(messages=messages)
-    assert "Add them." in decode(sampler.calls[1].prompt.to_ints())  # the model saw it
+    seen = decode(sampler.calls[1].prompt.to_ints(), renderer_name)
+    assert "Add them." in seen  # the model saw it
 
     (conversation,) = build_conversations(recorder.path)
     assert conversation.messages[1][REASONING_SENT_KEY] is True
     examples = conversation_to_checked_examples(
         conversation.messages,
         conversation.tools,
-        fake_renderer(renderer_name),
-        base_model="fake/qwen3",
-        renderer_name=renderer_name,
+        make_renderer(renderer_name),
+        base_model=base_model,
     )
     assert [e.exact for e in examples] == [True, True]
     for example, call, text in zip(examples, sampler.calls, script, strict=True):
-        assert example.model_input.to_ints() == call.prompt.to_ints() + encode(text)
+        assert example.model_input.to_ints() == call.prompt.to_ints() + encode(text, renderer_name)
