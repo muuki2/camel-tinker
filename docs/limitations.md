@@ -5,38 +5,62 @@ This page is a part of the [camel-tinker documentation](README.md).
 Read this page before you use camel-tinker for important work.
 
 - **Training data from the `"openai"` transport can be different from
-  inference.** The endpoint returns only text. Thus, `train` renders these
-  turns again with the tinker-cookbook renderer. We found two differences:
-  - For Qwen3 thinking models, tinker-cookbook adds one newline more than the
-    Hugging Face template. We found this in versions 0.8.2, 0.8.4, 0.8.5, and
-    0.9.0. This newline comes before a tool call that follows reasoning. The
-    trained model then learns a format that the model did not write.
-  - For `Qwen/Qwen3.5-4B`, the endpoint and the tinker-cookbook renderer
-    declare a tool differently. In the live test, the endpoint counted 9 more
-    prompt tokens than the renderer for the same request with one tool. Thus,
-    the training prompt is not the prompt that the endpoint used. For
-    `Qwen/Qwen4-35B-A3B`, the two counts were equal.
+  inference.** The endpoint returns only text, and the Tinker server makes the
+  prompt. Thus, `train` renders these turns again with the renderer, and it has
+  no data to compare the result with inference:
+  - The records have no sampled token IDs and no prompt fingerprint. The plan
+    thus counts none of these examples as exact.
+  - In the offline tests, the renderers write a turn again as the model wrote
+    it, token by token. The tests use the Qwen3, Qwen3.5, Qwen3.8, and Qwen4
+    renderers. But the model can write a turn in a different form, for example
+    with other spaces in the arguments of a tool call. The renderer writes one
+    form only.
+  - We did not compare the prompt of the server with the prompt of the renderer
+    for version 0.3. With version 0.2 and `Qwen/Qwen3.5-4B`, the endpoint
+    counted 9 more prompt tokens than the renderer of tinker-cookbook 0.8, for
+    a request with one tool. The renderer of `tml-renderers` writes 9 more
+    tokens than that renderer for the tool of our comparison. Thus, we expect
+    that the two prompts agree now. This is not a measured result. Until we
+    measure it, use a checkpoint with the transport that recorded its training
+    data, if you can.
 
   For more data, see [API notes](api-notes.md). If you train on the records, use the
   native transport.
-- **For some models, the two transports do not give the model the same prompt
-  for a request with tools.** The cause is the tool declaration, see above. We
-  found this for `Qwen/Qwen3.5-4B`. A checkpoint that you trained on native
-  records thus gets a different tool declaration through the `"openai"`
-  transport. In the live test, such a checkpoint called the tool correctly
-  through the two transports. If you can, record and use a checkpoint with the
-  same transport.
-- **The live tests ran with two models.** On 2026-12-21, the live tests passed
-  with `Qwen/Qwen3.5-4B` and with `Qwen/Qwen4-35B-A3B`, on the two transports.
-  We tested no other model on the live service. For the results, see
-  [Live test results](api-notes.md#live-test-results-2026-12-21).
-- **camel-tinker does not operate with tinker-cookbook 0.10 or later.**
-  camel-tinker uses the module `tinker_cookbook.renderers`. tinker-cookbook
-  0.9 warns that version 0.10 removes this module. Thus, camel-tinker requires
-  a tinker-cookbook version before 0.10. With tinker-cookbook 0.9, the import
-  of camel-tinker gives a `DeprecationWarning`, and the results do not change.
-  A later version of camel-tinker will use the renderers of the
-  `tml-renderers` package.
+- **Version 0.3 is not yet tested on the Tinker service.** On 2026-12-21, the
+  live tests passed with `Qwen/Qwen3.5-4B` and with `Qwen/Qwen4-35B-A3B`, on
+  the two transports. That was version 0.2, with the renderers of
+  tinker-cookbook 0.8. We tested no other model on the live service. For the
+  results, see [Live test results](api-notes.md#live-test-results-2026-12-21).
+  For version 0.3, we have the offline tests only. For `Qwen/Qwen4-35B-A3B`, the
+  old renderer and the new renderer gave the same tokens in our comparison.
+- **Records and checkpoints of version 0.2 are not exact with version 0.3.**
+  - A record of version 0.2 names its renderer, for example `qwen3_5`. Version
+    0.3 does not know these names. Thus, `train` renders the turns of such a
+    record again from text. It logs a warning for each turn, and the plan
+    counts these examples as not exact. Record the runs again to get exact
+    examples.
+  - For `Qwen/Qwen3.5-4B`, the new renderer declares a tool in the OpenAI form:
+    `{"type": "function", "function": {...}}`. The renderer of version 0.2
+    wrote the function object only. Thus, a checkpoint that you trained with
+    version 0.2 gets a different tool declaration from version 0.3.
+  - For Qwen3 and Qwen3.5, the new renderer keeps the reasoning of the tool
+    rounds that follow the last user message. The renderer of version 0.2
+    removed it. This applies only if the caller sends the reasoning back.
+    CAMEL does not send it back. Thus, this changes nothing for a CAMEL agent.
+- **camel-tinker requires tinker-cookbook 0.9 or later, and it uses its new
+  modules.** These modules are `tinker_cookbook.messages`,
+  `tinker_cookbook.parsing`, and
+  `tinker_cookbook.third_party.tml_renderers_compat`. They came with version
+  0.9.0 or changed in it. A later version of tinker-cookbook can change them
+  again. We could not test tinker-cookbook 0.10, because it was not released on
+  2026-12-25. camel-tinker uses no name that tinker-cookbook 0.9.0 marks as
+  deprecated. The tests make sure of this. camel-tinker 0.2 and earlier
+  versions do not operate with tinker-cookbook 0.10.
+- **The default renderer comes from `tml-renderers`.** If `tml-renderers` has
+  no default renderer for a base model, `create_tinker_model` and `train`
+  raise `ValueError`. Then give a renderer of `tml_renderers.renderers`.
+  tinker-cookbook 0.8 had renderers for Llama 3 and for other base models.
+  `tml-renderers` 0.5.3 does not have them.
 - **Tinker does not sample from each model that it trains.** On 2026-12-21,
   `Qwen/Qwen3-8B` was trainable but not sampleable. Thus, an agent cannot use
   this model, and no model with the `qwen3` renderer is available for agents.
@@ -50,23 +74,40 @@ Read this page before you use camel-tinker for important work.
   - It ignores `extra_body` and the other request fields that it does not
     know, for example `frequency_penalty`. It logs a warning one time for each
     of these fields.
-  - The renderer sets the chat template. To set thinking on or off, select a
-    renderer with `renderer_name=`, for example `qwen3_disable_thinking`.
+  - The renderer sets the chat template. To set thinking on or off, give a
+    renderer with `renderer=`, for example
+    `tml_renderers.renderers.Qwen35.disable_thinking()`.
   - It does not parse a response that stopped at `max_tokens`. The full text
     of that response is in `content`, and `finish_reason` is `"length"`. For a
     thinking model, this text can be the reasoning, with or without the
     `<think>` tags. Thus, set `max_tokens` high enough for the reasoning and
     the answer.
+- **For Qwen3.5 and Qwen3.8, a conversation can have only one system message,
+  and it must be the first message.** The chat template of these models has
+  this rule, and the `Qwen35` and `Qwen38` renderers apply it. For a different
+  conversation, the native transport raises `ConversionError`, and `train` does
+  not use the conversation. The Qwen3 and Qwen4 renderers do not have this
+  rule.
+- **A response that a stop sequence of the caller ended is not trained by
+  default.** The model did not write its end token. Thus, the record has the
+  termination `"malformed"`. Only a renderer that stops on strings accepts a
+  stop sequence of the caller.
 - **camel-tinker supports only text.** For image content and audio content,
   the native transport raises `ConversionError`. `train` does not use a
   conversation that contains such content, and it logs a warning.
 - **The offline tests prove the exact match with inference only for camel-ai
-  0.2.90 and for the Qwen3, Qwen3.5, and Qwen3.8 renderers.** The live tests
-  prove it for the Qwen4 renderer. For other versions and other renderers, read
-  `plan.num_exact_examples` and `plan.num_prompt_mismatches` before you train.
-- **Tools need a chat model with a renderer that supports tools.** Base models
-  and Llama 3 cannot use tools. They use the `role_colon` and `llama3`
-  renderers.
+  0.2.90 and for the Qwen3, Qwen3.5, Qwen3.8, and Qwen4 renderers.** For other
+  versions and other renderers, read `plan.num_exact_examples` and
+  `plan.num_prompt_mismatches` before you train.
+- **Tools need a renderer that has a format for tool calls.** In
+  `tml-renderers` 0.5.3, the renderers `DeepSeekV3`, `DeepSeekV31`, and
+  `Inkling2RoleColon` have no such format. With tools, the native transport
+  raises `ConversionError` for them.
+- **A renderer that has thinking off does not render a turn with reasoning.**
+  Such a renderer is, for example, `Qwen35.disable_thinking()`. If the records
+  have reasoning and training uses this renderer, `train` does not use these
+  conversations, and it logs a warning. Use the same renderer for inference
+  and for training.
 - **Each assistant turn is one example.** This gives the exact inference prompt
   for each turn. But the token cost increases with the square of the number of
   turns. A future version can pack turns for the renderers that permit it.

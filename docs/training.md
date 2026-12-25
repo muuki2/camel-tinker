@@ -25,10 +25,15 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
 - Each trainable assistant turn is one training example. The example contains
   the prompt that the model saw for that turn, then the turn. The loss applies
   only to the tokens of the turn.
-- `train` uses the renderer `config.renderer_name`. If you do not set it,
-  `train` uses the renderer that tinker-cookbook recommends for the base model.
-  The native transport selects its renderer in the same way. Thus, use the
-  default for both, or set the same name for both.
+- `train` uses the renderer `config.renderer`. If you do not set it, `train`
+  uses the default renderer of the base model. The native transport selects
+  its renderer in the same way. Thus, use the default for both, or give the
+  same renderer to both. `config.renderer` accepts a renderer of
+  `tml_renderers.renderers` or a renderer config. See
+  [The renderer](transports.md#the-renderer).
+- `train` uses the sampled tokens of a turn only if the record has the same
+  base model and the same renderer config as the run. If not, `train` renders
+  the turn again from text and logs a warning.
 - `max_train_tokens` is a hard limit on all tokens that the run sends to the
   Tinker training API. The limit includes the forward-backward passes of all
   epochs and the validation forward passes.
@@ -36,8 +41,7 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
   This occurs before `train` creates a training client. `train` also examines
   the limit again before each batch.
 - `dry_run=True` makes all examples and reports the counts and the planned
-  tokens. It does not call Tinker. It loads the tokenizer from Hugging Face. This
-  download is free.
+  tokens. It does not call Tinker, and it needs no download.
 - A dry run does not raise `TokenBudgetExceeded`. Read `plan.within_budget`.
 - The plan compares each example with inference:
   - `plan.num_exact_examples` is the number of examples that are the same as
@@ -51,6 +55,9 @@ result.sampler_path  # tinker://<run>/sampler_weights/<name>
     a mismatch.
 - `train` saves the checkpoint with `save_weights_for_sampler`. To delete a test
   checkpoint automatically, set `checkpoint_ttl_seconds`. The minimum is 3600.
+- To use the checkpoint, give the result to `create_tinker_model`:
+  `create_tinker_model(result.sampler_path, base_model=result.base_model,
+  renderer=result.renderer_config)`.
 - If a Tinker call fails during training, `train` raises that error and saves
   no checkpoint. Tinker charges for the tokens that the run sent before the
   error.

@@ -6,32 +6,127 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
-## [0.2.2] - 2026-12-25
+The next version is 0.3.0. It changes camel-tinker to the renderers of the
+`tml-renderers` package. tinker-cookbook 0.9.0 warns that version 0.10 removes
+the renderers that camel-tinker 0.1 and 0.2 use. Thus, those versions do not
+operate with tinker-cookbook 0.10.
 
-This version changes one requirement. The behavior is the behavior of version
-0.2.0.
+This version changes the API, the records, and the prompts of some models.
+Read "Changed" before you upgrade.
 
 ### Changed
 
-- The requirement for tinker-cookbook is now `>=0.8.2,<0.10`. tinker-cookbook
-  0.9.0 warns that version 0.10 removes the module `tinker_cookbook.renderers`.
-  camel-tinker imports this module. Thus, camel-tinker 0.2.1 and earlier
-  versions cannot operate with tinker-cookbook 0.10. With the limit, an
-  installation gets a version of tinker-cookbook that operates.
-- All offline tests pass with tinker-cookbook 0.9.0.
+- **The renderers come from `tml-renderers`.** The native transport and
+  `train` use the renderers of this package, with the conversion functions of
+  tinker-cookbook 0.9.
+  - The requirements are `tinker-cookbook>=0.9` and `tml-renderers>=0.5.3`.
+  - A renderer contains its tokenizer. Thus, the native transport and `train`
+    do not download a tokenizer from Hugging Face.
+  - The default renderer of a base model comes from the registry of
+    `tml-renderers`. A model that is not in the registry needs a renderer from
+    you. The registry has no Llama model.
+- **`renderer=` replaces `renderer_name=`.** A renderer of `tml-renderers` has
+  settings, not a name. Change your code as follows:
+
+  | Version 0.2 | Version 0.3 |
+  | --- | --- |
+  | `create_tinker_model(..., renderer_name="qwen3_5_disable_thinking")` | `create_tinker_model(..., renderer=renderers.Qwen35.disable_thinking())` |
+  | `TrainConfig(..., renderer_name=...)` | `TrainConfig(..., renderer=...)` |
+  | `train(..., renderer=...)` | `TrainConfig(..., renderer=...)` |
+  | `result.renderer_name`, `plan.renderer_name` | `result.renderer_config`, `plan.renderer_config` |
+  | `create_tinker_model(path, renderer_name=result.renderer_name)` | `create_tinker_model(path, renderer=result.renderer_config)` |
+
+  - `renderers` is the module `tml_renderers.renderers`.
+  - `renderer=` accepts a renderer or a renderer config. A renderer config is
+    the dict that `renderer.to_config()` gives.
+  - A renderer name (a string) raises `TypeError`.
+  - The `"openai"` transport raises `ValueError` for a renderer. Version 0.2
+    ignored `renderer_name` there.
+  - A renderer no longer needs `base_model` in `create_tinker_model`.
+- **The records.**
+  - `tinker.renderer` is a renderer config (a dict). It was a name.
+  - `tinker.termination` is `"stop_sequence"` or `"malformed"`. It is not
+    `null` for a response that does not parse.
+  - `train` renders the turns of a version 0.2 record again from text, because
+    it cannot make the renderer of that record. The plan counts these examples
+    as not exact.
+- **The prompts.** We compared the old and the new renderers offline. See
+  `docs/api-notes.md`.
+  - `Qwen/Qwen4-35B-A3B`: the same tokens.
+  - `Qwen/Qwen3.5-4B`: the new renderer declares a tool in the OpenAI form
+    (`{"type": "function", "function": {...}}`). The old renderer wrote the
+    function object only. This was 9 tokens more for one tool. A checkpoint
+    that you trained with version 0.2 thus gets a different tool declaration.
+  - Qwen3 and Qwen3.5: the new renderers keep the reasoning of the tool rounds
+    that follow the last user message. This applies only if the caller sends
+    the reasoning back. CAMEL does not send it back.
+  - Qwen3.5 and Qwen3.8: the new renderers accept only one system message, and
+    it must be the first message. This is the rule of the chat template of
+    these models. For a different conversation, the native transport raises
+    `ConversionError`, and `train` does not use the conversation.
+- **Responses that do not parse.**
+  - If text follows a tool call in a response, the call stays a tool call, and
+    the text goes to the content. The termination of the response is
+    `"malformed"`.
+  - If a stop sequence of the caller ends a response, the response parses.
+    Its termination is `"malformed"`, because the model did not write its end
+    token.
+- **Tool call IDs.** The parser gives each tool call an ID of the form
+  `functions.add:0`. camel-tinker keeps it. If the conversation has this ID
+  already, the call gets a new ID (`call_...`). Version 0.2 gave each Qwen
+  tool call a new `call_...` ID.
+- **`camel_tinker.rendering`.**
+  - Removed: `resolve_renderer_name`.
+  - `load_renderer(base_model, renderer=None)` takes a renderer or a renderer
+    config in the place of a name.
+  - `to_renderer_messages(messages, tools)` has no renderer argument.
+  - `conversation_to_examples` and `conversation_to_checked_examples` have no
+    `renderer_name` argument.
+  - New: `render_prompt`, `parse_completion`, `renderer_config`,
+    `describe_renderer`, and `stop_sequences`.
+- **`camel_tinker.native`.** `TinkerChatClient` and `AsyncTinkerChatClient`
+  have no `renderer_name` argument. The property `renderer_config` replaces
+  `renderer_name`.
+- `create_tinker_model` makes the renderer before it makes a sampling client,
+  if it knows the base model. Thus, a base model without a renderer stops the
+  call before it uses Tinker. For a checkpoint path without `base_model=`, the
+  backend first gets the base model from Tinker.
+- `TokenizerTokenCounter` accepts the tokenizer of a renderer. It also accepts
+  a tokenizer of the Hugging Face type, as before.
+
+### Added
+
+- Offline tests for the Qwen4 renderer. All offline tests now use the real
+  renderers with their real tokenizers.
+- A test for each renderer setting that we test: an example that `train`
+  renders again from text starts with the prompt of the native transport.
+- A `Dockerfile` that runs the checks in a clean Linux environment, and a CI
+  job that builds it and runs it without a network.
+- CI runs each week. A deprecation warning for the code of camel-tinker is an
+  error in the tests. Thus, CI fails before tinker-cookbook removes a name
+  that camel-tinker uses.
 
 ### Fixed
 
-- The type check (`mypy`) passes with tinker-cookbook 0.9.0. One return value
-  had the type `Any` with this version.
+- The Qwen3 renderer no longer adds a newline when `train` renders a turn again
+  that has reasoning and a tool call. This was a known issue of version 0.1.0.
+  It affected the records of the `"openai"` transport.
 
 ### Known issues
 
-- camel-tinker does not operate with tinker-cookbook 0.10 or later. A later
-  version of camel-tinker will use the renderers of the `tml-renderers`
-  package, which replace the removed module.
-- With tinker-cookbook 0.9, the import of camel-tinker gives a
-  `DeprecationWarning`. The results do not change.
+The known issues of version 0.2.0 apply to this version too, with these
+changes:
+
+- **Version 0.3.0 is not yet tested on the Tinker service.** The live tests of
+  2026-12-21 ran with version 0.2. The offline tests pass.
+- We could not test tinker-cookbook 0.10, because it was not released on
+  2026-12-25. camel-tinker uses no name that tinker-cookbook 0.9.0 marks as
+  deprecated.
+- For `Qwen/Qwen3.5-4B` and version 0.2, the `"openai"` endpoint and the
+  renderer did not count the same number of prompt tokens for a request with a
+  tool. The new renderer writes the tool declaration in the form that agrees
+  with the counts of the endpoint. We did not measure this on the live
+  service.
 
 ## [0.2.1] - 2026-12-21
 
@@ -183,8 +278,7 @@ This is the first version.
   `"openai"` transport again, so this newline affects that data. The native
   transport is not affected.
 
-[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.2.2...HEAD
-[0.2.2]: https://github.com/muuki2/camel-tinker/compare/v0.2.1...v0.2.2
+[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.2.1...HEAD
 [0.2.1]: https://github.com/muuki2/camel-tinker/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/muuki2/camel-tinker/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/muuki2/camel-tinker/releases/tag/v0.1.0

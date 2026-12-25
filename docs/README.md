@@ -18,7 +18,7 @@ and a quickstart. The pages that follow give the details.
 
 | Page | Contents |
 | --- | --- |
-| [API notes](api-notes.md) | The parts of CAMEL, the Tinker SDK, and tinker-cookbook that camel-tinker uses. This page also has the results of the live tests. |
+| [API notes](api-notes.md) | The parts of CAMEL, the Tinker SDK, tinker-cookbook, and tml-renderers that camel-tinker uses. This page also has the results of the live tests. |
 | [Changelog](../CHANGELOG.md) | The changes in each version, and the known issues. |
 
 ## Terms
@@ -33,5 +33,9 @@ The documentation uses these terms:
 - **Adapter**: the LoRA weights that Tinker trains for a base model.
 - **Checkpoint**: a LoRA sampler checkpoint on Tinker. It is a saved adapter.
   Its path starts with `tinker://`.
-- **Renderer**: the tinker-cookbook object that changes messages into the
-  tokens of one model family, and tokens into messages.
+- **Renderer**: the object of the `tml-renderers` package that changes messages
+  into the tokens of one model family, and tokens into messages. A renderer
+  contains its tokenizer.
+- **Renderer config**: the settings of a renderer as a dict, for example
+  `{"renderer": "Qwen35", "enable_thinking": true, ...}`. JSON can contain it.
+  The records contain it, and `renderer=` accepts it.

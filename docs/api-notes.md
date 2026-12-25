@@ -8,6 +8,11 @@ one of these packages, examine these items again.
 On 2026-12-21, we ran the live tests on the Tinker service. For the results,
 see [Live test results](#live-test-results-2026-12-21).
 
+On 2026-12-25, we changed camel-tinker to the renderers of `tml-renderers`
+(version 0.3.0), and we examined tinker-cookbook 0.9.0 and tml-renderers 0.5.3.
+The live tests of 2026-12-21 ran with version 0.2 and the renderers of
+tinker-cookbook 0.8. Version 0.3 is not yet tested on the live service.
+
 Each item that comes from the original list of assumptions has one of these
 labels:
 
@@ -22,32 +27,29 @@ labels:
 | --- | --- | --- |
 | camel-ai | 0.2.90 | The latest stable release on PyPI. 0.2.91a7 is a pre-release. |
 | tinker | 0.43.0 | tinker-cookbook installs it. |
-| tinker-cookbook | 0.8.2 | |
-| tml-renderers | 0.5.2 | tinker-cookbook installs it. |
-| openai | 3.73.0 | |
+| tinker-cookbook | 0.9.0 | The first version that camel-tinker 0.3 accepts. |
+| tml-renderers | 0.5.3 | tinker-cookbook 0.9.0 requires this version or later. |
+| openai | 3.76.1 | |
 | transformers | 5.27.1 | tinker-cookbook installs it. |
 | torch | 2.16.0 | tinker-cookbook installs it. |
 | mcp | 1.30.0 | Pinned below version 2. See [Environment](#environment). |
 | Python | 3.12.13 and 3.11.12 | All tests pass on the two versions. CI also runs them on Python 3.13. |
 
-On 2026-12-20, a new installation got tinker-cookbook 0.8.4 and openai 3.74.1.
-All offline tests pass with these versions too.
-
-On 2026-12-25, a new installation got tinker-cookbook 0.9.0, tml-renderers
-0.5.3, and openai 3.76.1. All offline tests pass with these versions too.
-tinker-cookbook 0.9.0 gives a `DeprecationWarning` for the module
-`tinker_cookbook.renderers` and for
-`model_info.get_recommended_renderer_name`. It says that version 0.10.0
-removes them. camel-tinker uses the two. Thus, `pyproject.toml` requires a
-tinker-cookbook version before 0.10. The replacement is the `tml-renderers`
-package, with `tinker_cookbook.model_info.get_default_renderer` and
-`tinker_cookbook.messages`. tinker-cookbook 0.8 does not have these two
-names.
+These are the versions of a new installation on 2026-12-25. All offline tests
+pass with them.
 
 All offline tests also pass with the lowest versions that `pyproject.toml`
-permits: camel-ai 0.2.90, tinker 0.43.0, tinker-cookbook 0.8.2, openai 1.99.2,
-pydantic 2.10.6, torch 2.10.0, and mcp 1.3.0, on Python 3.11. A CI job tests
-these versions.
+permits: camel-ai 0.2.90, tinker 0.43.0, tinker-cookbook 0.9.0, tml-renderers
+0.5.3, openai 1.99.2, pydantic 2.10.6, torch 2.10.0, and mcp 1.3.0, on Python
+3.11. A CI job tests these versions.
+
+Versions 0.1 and 0.2 of camel-tinker used the renderers of tinker-cookbook
+0.8.2 to 0.9.0 (`tinker_cookbook.renderers`). tinker-cookbook 0.9.0 gives a
+`DeprecationWarning` for this module and for
+`model_info.get_recommended_renderer_name`. It says that version 0.10.0 removes
+them. The helper that gives the warning raises `RuntimeError` in its place when
+the installed version is 0.10.0 or later. Thus, camel-tinker 0.2 and earlier
+versions do not import with tinker-cookbook 0.10.
 
 Sources:
 
@@ -58,7 +60,7 @@ Sources:
 ## Environment
 
 - **Python 3.11 is the minimum version.** `tinker` 0.43.0, `tinker-cookbook`
-  0.8.2, and `tml-renderers` 0.5.2 declare `Requires-Python: >=3.11`. Thus,
+  0.9.0, and `tml-renderers` 0.5.3 declare `Requires-Python: >=3.11`. Thus,
   camel-tinker cannot support Python 3.10.
 - **camel-ai 0.2.90 does not import with mcp 2.x.**
   - `camel/toolkits/base.py` contains `from mcp.server import FastMCP`.
@@ -82,9 +84,13 @@ Sources:
   - On 2026-12-21, the `master` branch of camel-ai declares
     `openai>=1.86.0,<3`. The lower limit is thus still incorrect. camel-ai
     0.2.90 has no upper limit, and all tests pass with openai 3.74.1.
-- **Direct imports.** camel-tinker imports `tinker`, `torch`, and `pydantic`.
-  The requirements name them, although tinker-cookbook and openai install them
-  too.
+- **Direct imports.** camel-tinker imports `tinker`, `torch`, `pydantic`, and
+  `tml_renderers`. The requirements name them, although tinker-cookbook and
+  openai install them too.
+- **psutil on Linux for ARM.** camel-ai requires psutil. On 2026-12-25, an
+  installation in a `python:3.12-slim` container for `linux/arm64` built
+  psutil 5.9.8 from source. This needs a C compiler. Thus, the `Dockerfile`
+  installs `gcc`.
 
 ## CAMEL (camel-ai 0.2.90)
 
@@ -309,104 +315,152 @@ Files:
 - **A response that stops at `max_tokens`.** **Verified on the live service.**
   For a response that stopped in the reasoning, the endpoint returned
   `content: null` and put the text in `reasoning_content`. The native transport
-  puts this text in `content`, because the tinker-cookbook renderer does not
-  parse a response that has no stop token.
+  puts this text in `content`, because the parser reads only a response that
+  has the end token.
 - **Chat template.** The documentation does not identify the chat template of
-  the server. The tinker-cookbook Qwen3 renderer says that it agrees with the
-  Hugging Face template. Other sources say that the endpoint uses that
-  template. On the live service, the endpoint did not count the same number of
-  prompt tokens as the tinker-cookbook renderer. See
+  the server. On the live service, with camel-tinker 0.2 and `Qwen/Qwen3.5-4B`,
+  the endpoint did not count the same number of prompt tokens as the renderer
+  of tinker-cookbook 0.8. See
   [Tool declaration difference](#tool-declaration-difference).
 
-## tinker-cookbook (0.8.2)
+## tinker-cookbook (0.9.0) and tml-renderers (0.5.3)
+
+We examined these packages on 2026-12-25. Only
+`src/camel_tinker/rendering.py` and `src/camel_tinker/trainer.py` import them.
 
 Files:
 
-- `tinker_cookbook/renderers/`: `__init__.py`, `base.py`, and `qwen3.py`.
-- `tinker_cookbook/model_info.py` and `tinker_cookbook/tokenizer_utils.py`.
+- `tml_renderers/`: `renderer.py`, `renderers.pyi`, `model_info.py`,
+  `tinker.py`, `tokenizers.pyi`, and `parse_errors.pyi`.
+- `tinker_cookbook/`: `messages.py`, `parsing.py`, `model_info.py`, and
+  `third_party/tml_renderers_compat.py`.
 - `tinker_cookbook/supervised/`: `common.py` and `data.py`.
-- `tinker_cookbook/recipes/sl_loop.py` and `tinker_cookbook/recipes/chat_sl/`.
 
+- **The renderers.** `tml_renderers.renderers` has one class for each model
+  family, for example `Qwen3`, `Qwen35`, `Qwen38`, and `Qwen4`.
+  - The arguments of the constructor are the settings, for example
+    `Qwen35(strip_thinking_from_history=True, enable_thinking=True)`.
+  - Class methods make usual variants, for example
+    `Qwen35.disable_thinking()`.
+  - A renderer contains its tokenizer (`renderer.tokenizer`). The tokenizer
+    data is in the package. Thus, a renderer needs no download.
+  - The first renderer of a family takes approximately 0.1 seconds to make.
 - **Renderer selection.**
-  - `renderers.get_renderer(name, tokenizer, image_processor=None,
-    model_name=None)` makes a renderer.
-  - `model_info.get_recommended_renderer_name(model_name)` gives the
-    recommended renderer.
-  - The text recipes give no image processor, also for models with vision
-    support.
-- **Qwen3.5 renderers.** We examined them on 2026-12-20.
-  - `get_recommended_renderer_name("Qwen/Qwen3.5-4B")` gives `qwen3_5`.
-  - These renderers write a tool call as XML: `<function=name>` and
-    `<parameter=name>`.
-  - The generation prompt of `qwen3_5` ends with `<think>\n`. Thus, the sampled
-    tokens start in the think block.
-  - `tests/test_render_match.py` examines `qwen3_5` and
-    `qwen3_5_disable_thinking`. For these renderers, the text that training
-    renders again is the same as the sampled text.
-  - `qwen3_5_preserve_thinking` keeps the reasoning of earlier turns in the
-    prompt. The other Qwen3 and Qwen3.5 renderers remove it. CAMEL does not
-    send this reasoning back, so this renderer changes nothing for a CAMEL
-    agent. For a caller that does send it back, a test in
-    `tests/test_render_match.py` examines that training keeps it.
-- **Qwen3.8 and Qwen4 renderers.** We examined them on 2026-12-21.
-  - `get_recommended_renderer_name("Qwen/Qwen3.8-27B")` gives
-    `qwen3_8_xhigh_reasoning`. It writes a turn in the format of `qwen3_5`.
-    `tests/test_render_match.py` examines it.
-  - `get_recommended_renderer_name("Qwen/Qwen4-35B-A3B")` gives
-    `qwen4_high_reasoning`.
-    - This renderer uses tml-renderers. It needs the tokenizer of its model.
-      Thus, the offline tests cannot examine it. The live tests examine it.
-    - It adds the line `Reasoning effort is set to high.` to the system
-      message.
-    - Its generation prompt ends with `<think>`, with no newline. The model
-      writes `</think>` with no newlines also.
-    - It writes each tool as the full object: `{"type": "function",
-      "function": {...}}`.
-- **Tokenizer.** `tokenizer_utils.get_tokenizer(model_name)` loads the Hugging
-  Face tokenizer and keeps it in a cache. For Llama 3, it loads a copy that has
-  no access restriction. For Inkling, it uses tml-renderers.
-- **`build_generation_prompt`.** `Renderer.build_generation_prompt(messages,
-  role="assistant", prefill=None)` returns a `ModelInput`.
-- **Supervised examples.**
-  - `build_supervised_example(messages, train_on_what)` returns
-    `(ModelInput, weights)`.
-  - `build_supervised_examples(...)` makes one example for each assistant
-    turn. It does this for renderers that do not have the "extension
-    property".
-- **`parse_response`.**
-  - `parse_response(tokens)` returns `(Message, ParseTermination)`.
-  - The values of `ParseTermination` are `STOP_SEQUENCE`, `EOS`, and
-    `MALFORMED`. This type replaced an older boolean.
-  - A tool call is a `ToolCall`. A tool call that the renderer cannot parse is
-    an `UnparsedToolCall(raw_text, error)`.
-- **`get_stop_sequences`.** It returns `list[int]` or `list[str]`.
+  - `tinker_cookbook.model_info.get_default_renderer(model_name)` gives the
+    default renderer of a model. It calls
+    `tml_renderers.get_default_renderer`.
+  - The registry is `tml_renderers.model_info.MODEL_RENDERERS`. A model that
+    is not in it raises `ValueError`.
+  - The registry has the Qwen, DeepSeek, Kimi, GLM, Nemotron, gpt-oss, and
+    Inkling models. It has no Llama model.
+- **Renderer config.**
+  - `renderer.to_config()` gives a dict with the class name (`renderer`), each
+    constructor argument, and `config_version`.
+  - `tml_renderers.renderers.from_config(config)` makes the renderer again.
+  - camel-tinker records this dict, and it compares two renderers with it.
+- **The prompt.**
+  - `renderer.render_for_completion(messages)` returns `(spans, parser)`.
+  - `tml_renderers.tinker.token_spans_to_tinker_model_input(spans)` changes
+    the spans into a `ModelInput`.
+  - The parser reads the response to this prompt.
+- **Messages.**
+  - `tinker_cookbook.messages` has `Message`, `ToolCall`, `ToolSpec`, and
+    `TrainOnWhat`.
+  - `tml_renderers_compat.tinker_messages_to_message_list(messages)` changes
+    these messages into the type that the renderers take.
+  - The conversion writes the arguments of a tool call again, with the spaces
+    of `json.dumps`. Arguments that are not a JSON object raise `ValueError`.
 - **Tools in the prompt.**
-  - `create_conversation_prefix_with_tools(tools, system_prompt)` puts the tool
-    specifications into the system message.
-  - Renderers without a tool format raise `NotImplementedError`. Examples:
-    `role_colon` and `llama3`.
-  - All base models (not chat models) use `role_colon`. Thus, base models
-    cannot use tools.
-- **`TrainOnWhat`.** The values are `LAST_ASSISTANT_MESSAGE`,
-  `LAST_ASSISTANT_TURN`, `ALL_ASSISTANT_MESSAGES`, `ALL_MESSAGES`,
-  `ALL_TOKENS`, `ALL_USER_AND_SYSTEM_MESSAGES`, and `CUSTOMIZED`.
+  - `tml_renderers_compat.conversation_prefix_with_tools(tools, system_prompt)`
+    gives a `tool_declare` message, then the system message.
+  - The renderer writes the declaration in the format of its model. The Qwen
+    renderers write each tool as the full object: `{"type": "function",
+    "function": {...}}`.
+  - The renderers `DeepSeekV3`, `DeepSeekV31`, and `Inkling2RoleColon` raise
+    `ValueError` for a `tool_declare` message.
+- **Qwen formats.**
+  - `Qwen3` writes a tool call as JSON in `<tool_call>` tags. Its prompt ends
+    with `<|im_start|>assistant\n`.
+  - `Qwen35`, `Qwen38`, and `Qwen4` write a tool call as XML:
+    `<function=name>` and `<parameter=name>`.
+  - The prompt of `Qwen35` and `Qwen38` ends with `<think>\n`. Thus, the
+    sampled tokens start in the think block.
+  - The prompt of `Qwen4` ends with `<think>`, with no newline. The model
+    writes `</think>` with no newlines also. `Qwen4` adds the line
+    `Reasoning effort is set to high.` to the system message.
+- **Reasoning in the history.** We examined a request with reasoning in two
+  assistant turns: a turn before the last user message, and a tool round after
+  it.
+  - `Qwen3` and `Qwen35` remove the reasoning of the first turn and keep the
+    reasoning of the tool round.
+  - `Qwen35(strip_thinking_from_history=False)`, `Qwen38`, and `Qwen4` keep
+    the two.
+  - CAMEL does not send reasoning back. Thus, a CAMEL agent has no reasoning
+    in its requests.
+- **Stop sequences.** `renderer.stop()` returns token IDs, strings, one
+  string, or `None`. All renderers of version 0.5.3 return token IDs, apart
+  from `Inkling2RoleColon`. That renderer returns the string `"\n\nUser:"`.
+- **Parsing.**
+  - `tinker_cookbook.parsing.parse_reply(parser, tokens)` returns the
+    assistant message. It raises `ValueError` if the response has no end token
+    or does not parse.
+  - `finished_parts(renderer, tokens, error)` returns the parts that did parse
+    for a response that has its end token. A tool call that does not parse is
+    an `UnparsedToolCall(raw_text, error)`.
+  - The parser gives each tool call an ID of the form `functions.add:0`. The
+    number is the position of the call in the response. Thus, the same ID can
+    occur in two responses of one conversation. camel-tinker gives a new ID to
+    a call if the conversation has its ID already.
+- **Supervised examples.**
+  - `tml_renderers_compat.tinker_messages_to_sft_message_list(messages,
+    train_on_what)` sets the loss weights.
+  - `renderer.render_for_sft(messages)` returns the training examples.
+  - `tml_renderers.tinker.training_example_to_tinker_model_input_and_weights`
+    changes one example into `(ModelInput, weights)`.
+  - A renderer that has thinking off raises `ValueError` for a trained turn
+    that has reasoning.
 - **Datums and loss.**
   - `supervised.common.datum_from_model_input_weights(model_input, weights,
     max_length=None, reduction="none")` moves the targets by one token for
     next-token prediction.
   - The supervised recipes use `reduction="mean"`.
   - `compute_mean_nll(logprobs, weights)` calculates the loss.
-- **`recipes/sl_loop.py`.** **Assumption: correct.**
+- **`recipes/sl_loop.py`.** **Assumption: correct.** We examined it in
+  tinker-cookbook 0.8.2.
   - The loop calls `forward_backward(batch, "cross_entropy")`.
   - Then it calls `optim_step(AdamParams(lr, beta1=0.9, beta2=0.95,
     eps=1e-8))`.
   - The learning rate decreases linearly.
   - camel-tinker uses the same pattern.
 
-### Renderer difference
+### Comparison of the old and the new renderers
 
-We found a difference between two renderers. It occurs for an assistant turn
-that has reasoning, no text, and a tool call.
+On 2026-12-25, we rendered the same conversation with the renderer of
+tinker-cookbook 0.9.0 (`tinker_cookbook.renderers`, as version 0.2 used it)
+and with the renderer of tml-renderers 0.5.3. The conversation had a system
+message, one tool, a question, a tool call with reasoning, the tool result,
+and an answer.
+
+| Model | Prompt for the first turn | Example for the last turn |
+| --- | --- | --- |
+| `Qwen/Qwen4-35B-A3B` | The same tokens (192) | The same tokens (253) and the same weights |
+| `Qwen/Qwen3.5-4B` | 281 tokens and 290 tokens | 340 tokens and 359 tokens |
+| `Qwen/Qwen3-8B` | The same tokens (168) | 218 tokens and 227 tokens |
+
+The differences have two causes:
+
+- **The tool declaration.** For Qwen3.5, the old renderer wrote the function
+  object only. The new renderer writes the full object. This is 9 tokens more
+  for this tool.
+- **Reasoning in the history.** The new Qwen3 and Qwen3.5 renderers keep the
+  reasoning of the tool round. The old renderers removed it. The example for
+  the last turn had this reasoning in its history, because the comparison did
+  not remove it. camel-tinker removes it for a CAMEL agent, as CAMEL does.
+
+### Renderer difference in tinker-cookbook 0.8
+
+Versions 0.1 and 0.2 of camel-tinker had this difference. It occurred for an
+assistant turn that has reasoning, no text, and a tool call.
 
 The Hugging Face Qwen3 template gives this text. We examined it with
 `Qwen/Qwen3-8B` and `transformers.apply_chat_template`.
@@ -418,31 +472,23 @@ The Hugging Face Qwen3 template gives this text. We examined it with
 
     <think>\nI should call add.\n</think>\n\n\n<tool_call>...
 
-The cause: its `has_text` check counts the think block as text. On 2026-12-21,
-the `main` branch of tinker-cookbook had the same code, and tinker-cookbook
-had no report for this difference.
+The cause: its `has_text` check counts the think block as text. The report is
+<https://github.com/thinking-machines-lab/tinker-cookbook/issues/1079>.
 
-`Qwen3_5Renderer` does not have this difference. We examined five types of
-turn: with and without reasoning, text, and a tool call.
-
-The effect: if training renders such a turn again from text, the model learns
-a newline that it did not write.
-
-How camel-tinker prevents the effect:
-
-- The native transport records the sampled token IDs. Training uses these
-  tokens. Thus, the native transport is not affected.
-- The `openai` transport returns only text. Thus, training renders its turns
-  again, and the difference affects them.
-- `tests/test_rendering.py` contains an xfail test for this difference. When
-  tinker-cookbook corrects the renderer, this test passes.
+The `Qwen3` renderer of tml-renderers 0.5.3 does not have this difference. It
+gives the text of the template. Thus, camel-tinker 0.3 does not have it. The
+test `test_qwen3_rerender_matches_hf_template_for_thinking_then_tool_call` in
+`tests/test_rendering.py` examines this. The test was an xfail test in version
+0.2.
 
 ### Tool declaration difference
 
-We found this difference on 2026-12-21, with `Qwen/Qwen3.5-4B` and one tool.
+We found this difference on 2026-12-21, with camel-tinker 0.2,
+`Qwen/Qwen3.5-4B`, and one tool. camel-tinker 0.3 uses a different renderer.
+See the end of this section.
 
-The Qwen3 and Qwen3.5 renderers of tinker-cookbook write each tool into the
-system message as the function object only:
+The Qwen3 and Qwen3.5 renderers of tinker-cookbook 0.8 write each tool into
+the system message as the function object only:
 
     {"name": "add", "description": "...", "parameters": {...}}
 
@@ -480,10 +526,22 @@ The effect:
 full object. For the same two requests, the renderer and the endpoint counted
 the same number of prompt tokens: 233 and 285.
 
+**Version 0.3.** The `Qwen35` renderer of tml-renderers writes the full object
+without the `strict` field. In the table, this is the form that agrees with
+the counts of the endpoint. In our comparison of the old and the new
+renderers, the new renderer wrote 9 tokens more for one tool. The endpoint
+also counted 9 tokens more than the old renderer. Thus, we expect that the
+renderer and the endpoint agree for `Qwen/Qwen3.5-4B` in version 0.3. We did
+not measure this on the live service.
+
 ## Live test results (2026-12-21)
 
-We ran `tests/test_live.py` with two models, on Python 3.12 with the versions
-in the [Versions](#versions) table. The ten tests passed with each model.
+These results are for camel-tinker 0.2, with the renderers of tinker-cookbook
+0.8.2. Version 0.3 is not yet tested on the live service.
+
+We ran `tests/test_live.py` with two models, on Python 3.12, with
+tinker-cookbook 0.8.2, tinker 0.43.0, and camel-ai 0.2.90. The ten tests
+passed with each model.
 
 | | `Qwen/Qwen3.5-4B` | `Qwen/Qwen4-35B-A3B` |
 | --- | --- | --- |

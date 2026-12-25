@@ -30,9 +30,10 @@ camel-tinker prevents this problem:
 
 - **The same tokens.** The native transport records the token IDs that Tinker
   sampled. `train` uses these tokens. It does not make them again from text.
-- **The same prompts.** The native transport and `train` use the same renderer.
-  The transport also records a fingerprint of each prompt. `train` compares the
-  prompts and gives the number of examples that are exact.
+- **The same prompts.** The native transport and `train` use the same renderer,
+  from the `tml-renderers` package of Thinking Machines. The transport also
+  records a fingerprint of each prompt. `train` compares the prompts and gives
+  the number of examples that are exact.
 - **A limit on cost.** A dry run shows the training plan and does not call
   Tinker. `max_train_tokens` is a hard limit on the training tokens.
 
@@ -57,8 +58,11 @@ You need these items:
 - A Tinker account with credit, and its API key. You need the key only for
   calls to Tinker. For the account and the key, see the
   [Tinker documentation](https://tinker-docs.thinkingmachines.ai).
-- Access to Hugging Face for the model tokenizer. The native transport and
-  `train` download the tokenizer at the first use. This download is free.
+
+> **This page describes version 0.3.0, which is not on PyPI yet.** PyPI has
+> version 0.2.1. That version selects the renderer with `renderer_name=`, and
+> it does not operate with tinker-cookbook 0.10. To use version 0.3.0 now,
+> install the newest code from GitHub (see below).
 
 1. Install camel-tinker:
 
@@ -85,6 +89,9 @@ You need these items:
 camel-tinker installs `mcp` version 1. camel-ai 0.2.90 does not import with
 `mcp` 2.x. Thus, do not upgrade `mcp` until camel-ai supports version 2.
 
+camel-tinker requires tinker-cookbook 0.9 or later. The native transport and
+`train` need no model download, because each renderer contains its tokenizer.
+
 To install the newest code from GitHub, use this command:
 
 ```bash
@@ -92,7 +99,7 @@ pip install "camel-tinker @ git+https://github.com/muuki2/camel-tinker"
 ```
 
 To install a release from GitHub, add its tag to the URL, for example
-`@v0.2.2`.
+`@v0.2.1`.
 
 ## Quickstart
 
@@ -142,8 +149,20 @@ print(train(conversations, config, dry_run=True).plan.summary())  # No calls to 
 
 result = train(conversations, config)  # This costs money.
 tuned = create_tinker_model(
-    result.sampler_path, base_model=base_model, renderer_name=result.renderer_name
+    result.sampler_path, base_model=base_model, renderer=result.renderer_config
 )
+```
+
+The backend and `train` use the default renderer of the base model. To use
+other settings, for example a model that does not think, give the same renderer
+to the two:
+
+```python
+from tml_renderers import renderers
+
+no_thinking = renderers.Qwen35.disable_thinking()
+model = create_tinker_model(base_model, renderer=no_thinking, recorder=recorder)
+config = TrainConfig(base_model=base_model, renderer=no_thinking, max_train_tokens=50_000)
 ```
 
 To train the same adapter further after the next runs, give the checkpoint to
@@ -169,8 +188,9 @@ TINKER_BASE_MODEL=Qwen/Qwen3.5-4B python examples/minimal_loop.py --train
 
 The script samples from Tinker in the two modes. Sampling costs money.
 
-On 2026-12-21, the script printed this plan for its four questions, with
-`Qwen/Qwen4-35B-A3B`:
+On 2026-12-21, version 0.2.0 of the script printed this plan for its four
+questions, with `Qwen/Qwen4-35B-A3B`. Version 0.3 prints the settings of the
+renderer in the place of the name `qwen4_high_reasoning`:
 
 ```text
 4 conversations (4 train, 0 validation) -> 8 train and 0 validation examples
@@ -191,6 +211,8 @@ these four questions used 2,878 prompt tokens and 441 response tokens.
   OpenAI-compatible endpoint.
 - **Tool calls.** The native transport changes the tool calls of the model into
   OpenAI `tool_calls`. One response can contain more than one tool call.
+- **No tokenizer download.** Each renderer contains the tokenizer of its model
+  family. Thus, a dry run of `train` operates without a network connection.
 - **Synchronous and asynchronous agents.** `ChatAgent.step` and
   `ChatAgent.astep` operate with the two transports.
 - **One recorder for many agents.** Each record has a run ID and an agent ID.
@@ -207,16 +229,23 @@ these four questions used 2,878 prompt tokens and 441 response tokens.
 
 ## Tested models
 
-| Model | Renderer | Offline tests | Live tests on 2026-12-21 |
+| Model | Default renderer | Offline tests | Live tests |
 | --- | --- | --- | --- |
-| `Qwen/Qwen3.5-4B` | `qwen3_5` | Yes | 10 of 10 passed |
-| `Qwen/Qwen4-35B-A3B` | `qwen4_high_reasoning` | No. The renderer needs the tokenizer of the model. | 10 of 10 passed |
-| `Qwen/Qwen3.8-27B` | `qwen3_8_xhigh_reasoning` | Yes | Not run |
-| `Qwen/Qwen3-8B` | `qwen3` | Yes | Not possible. Tinker does not sample from this model. |
+| `Qwen/Qwen3.5-4B` | `Qwen35` | Yes | Version 0.2: 10 of 10 passed on 2026-12-21. Version 0.3: not run. |
+| `Qwen/Qwen4-35B-A3B` | `Qwen4` | Yes | Version 0.2: 10 of 10 passed on 2026-12-21. Version 0.3: not run. |
+| `Qwen/Qwen3.8-27B` | `Qwen38` | Yes | Not run |
+| `Qwen/Qwen3-8B` | `Qwen3` | Yes | Not possible. On 2026-12-21, Tinker did not sample from this model. |
 
 The offline tests make sure that the training examples are the same as the
-inference prompts and the sampled tokens, token by token. The live tests make
-sure of this on the Tinker service.
+inference prompts and the sampled tokens, token by token. They use the real
+renderers with their real tokenizers. The live tests make sure of this on the
+Tinker service.
+
+Version 0.3 uses the renderers of `tml-renderers`. Version 0.2 used the
+renderers of tinker-cookbook 0.8. For `Qwen/Qwen4-35B-A3B`, the two give the
+same tokens in our comparison. For `Qwen/Qwen3.5-4B`, the new renderer writes
+the tool declaration differently. See
+[Limitations](https://github.com/muuki2/camel-tinker/blob/main/docs/limitations.md).
 
 For a different model, do a dry run first. Then read
 `plan.num_exact_examples` and `plan.num_prompt_mismatches`. Tools need a chat
@@ -265,11 +294,14 @@ records each change. The public API is the list of names in
 
 CI runs the tests on Python 3.11, 3.12, and 3.13. It uses the newest versions
 of the dependencies and the lowest versions that the package permits. On
-2026-12-25, these were camel-ai 0.2.90, tinker 0.43.0, and tinker-cookbook
-0.8.2 and 0.9.0.
+2026-12-25, these were camel-ai 0.2.90, tinker 0.43.0, tinker-cookbook 0.9.0,
+and tml-renderers 0.5.3. CI also runs each week, because a new version of a
+dependency can break the package.
 
-camel-tinker requires a tinker-cookbook version before 0.10. See
-[Limitations](https://github.com/muuki2/camel-tinker/blob/main/docs/limitations.md).
+tinker-cookbook removes a deprecated name one minor version after it starts to
+warn. Thus, the tests fail on each deprecation warning for the code of
+camel-tinker. camel-tinker 0.2 and earlier versions do not operate with
+tinker-cookbook 0.10.
 
 ## Contribute and report problems
 
@@ -287,8 +319,9 @@ camel-tinker requires a tinker-cookbook version before 0.10. See
 ## Acknowledgements
 
 camel-tinker uses [CAMEL-AI](https://github.com/camel-ai/camel), the
-[Tinker SDK](https://tinker-docs.thinkingmachines.ai), and
-[tinker-cookbook](https://github.com/thinking-machines-lab/tinker-cookbook).
+[Tinker SDK](https://tinker-docs.thinkingmachines.ai),
+[tinker-cookbook](https://github.com/thinking-machines-lab/tinker-cookbook),
+and [tml-renderers](https://pypi.org/project/tml-renderers/).
 
 camel-tinker is an independent project. It is not a product of CAMEL-AI.org or
 of Thinking Machines.

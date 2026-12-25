@@ -8,7 +8,8 @@ problem and how to send a change.
 Open an issue at <https://github.com/muuki2/camel-tinker/issues>. Include this
 data:
 
-- The versions of camel-tinker, camel-ai, tinker, and tinker-cookbook.
+- The versions of camel-tinker, camel-ai, tinker, tinker-cookbook, and
+  tml-renderers.
 - The transport (`"native"` or `"openai"`), the base model, and the renderer.
 - The smallest program that shows the problem.
 - The full error message.

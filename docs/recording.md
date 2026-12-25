@@ -23,11 +23,17 @@ Each model call adds one record to the file. A record has these fields:
 - `tinker`: data from the native transport. Other transports leave this field
   empty. The field contains:
   - the sampled token IDs (`completion_token_ids`)
-  - the renderer and the base model
+  - the renderer config (`renderer`) and the base model
   - the number of prompt tokens (`prompt_token_count`) and a fingerprint of
     the prompt (`prompt_sha256`)
-  - how the response ended (`termination`)
+  - how the response ended (`termination`): `"stop_sequence"` if the sampled
+    tokens end with the end token of the model and the response parsed, and
+    `"malformed"` if not
   - the number of tool calls that the renderer could not parse.
+
+  In the records of camel-tinker 0.2, `renderer` is a renderer name, which is
+  a string. `train` renders the turns of these records again from text. See
+  [Limitations](limitations.md).
 - `num_choices`: the number of choices in the response.
 - `alternatives`: the other choices of a request with `n > 1`. Each item has
   `response`, `finish_reason`, and `tinker`. For `n = 1`, the value is `null`.
