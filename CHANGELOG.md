@@ -6,6 +6,27 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-25
+
+This version changes one requirement. The code is the code of version 0.2.0.
+
+### Changed
+
+- The requirement for tinker-cookbook is now `>=0.8.2,<0.10`. tinker-cookbook
+  0.9.0 warns that version 0.10 removes the module `tinker_cookbook.renderers`.
+  camel-tinker imports this module. Thus, camel-tinker 0.2.1 and earlier
+  versions cannot operate with tinker-cookbook 0.10. With the limit, an
+  installation gets a version of tinker-cookbook that operates.
+- All offline tests pass with tinker-cookbook 0.9.0.
+
+### Known issues
+
+- camel-tinker does not operate with tinker-cookbook 0.10 or later. A later
+  version of camel-tinker will use the renderers of the `tml-renderers`
+  package, which replace the removed module.
+- With tinker-cookbook 0.9, the import of camel-tinker gives a
+  `DeprecationWarning`. The results do not change.
+
 ## [0.2.1] - 2026-12-21
 
 This version changes the documentation and the packaging. The code is the
@@ -156,7 +177,8 @@ This is the first version.
   `"openai"` transport again, so this newline affects that data. The native
   transport is not affected.
 
-[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/muuki2/camel-tinker/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/muuki2/camel-tinker/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/muuki2/camel-tinker/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/muuki2/camel-tinker/releases/tag/v0.1.0

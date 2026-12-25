@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "camel-tinker"
-version = "0.2.1"
+version = "0.2.2"
 description = "Run CAMEL-AI agents on Tinker models, record their trajectories, and LoRA fine-tune on them."
 readme = "README.md"
 # tinker and tinker-cookbook require Python 3.11 or newer.
@@ -29,7 +29,10 @@ classifiers = [
 dependencies = [
     "camel-ai>=0.2.90",
     "tinker>=0.43",
-    "tinker-cookbook>=0.8.2",
+    # tinker-cookbook 0.9 warns that version 0.10 removes `tinker_cookbook.renderers`.
+    # camel-tinker imports that module. Remove the limit when camel-tinker uses
+    # the renderers of tml-renderers.
+    "tinker-cookbook>=0.8.2,<0.10",
     # camel-ai 0.2.90 declares openai>=1.86 but imports a name that openai has
     # only from 1.99.2 (ChatCompletionMessageFunctionToolCall).
     "openai>=1.99.2",

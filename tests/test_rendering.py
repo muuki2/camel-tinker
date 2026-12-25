@@ -184,7 +184,8 @@ def test_rerendered_examples_put_loss_on_assistant_tokens_only() -> None:
 
 
 @pytest.mark.xfail(
-    reason="tinker-cookbook 0.8.2 and 0.8.4 Qwen3Renderer writes '</think>\\n\\n\\n<tool_call>' "
+    reason="The tinker-cookbook Qwen3Renderer (seen in 0.8.2, 0.8.4, 0.8.5 and 0.9.0) writes "
+    "'</think>\\n\\n\\n<tool_call>' "
     "where the Hugging Face Qwen3 template writes '</think>\\n\\n<tool_call>'. Re-rendered "
     "turns then differ from what the model generates; train on sampled tokens instead.",
     strict=False,

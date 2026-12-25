@@ -33,6 +33,17 @@ labels:
 On 2026-12-20, a new installation got tinker-cookbook 0.8.4 and openai 3.74.1.
 All offline tests pass with these versions too.
 
+On 2026-12-25, a new installation got tinker-cookbook 0.9.0, tml-renderers
+0.5.3, and openai 3.76.1. All offline tests pass with these versions too.
+tinker-cookbook 0.9.0 gives a `DeprecationWarning` for the module
+`tinker_cookbook.renderers` and for
+`model_info.get_recommended_renderer_name`. It says that version 0.10.0
+removes them. camel-tinker uses the two. Thus, `pyproject.toml` requires a
+tinker-cookbook version before 0.10. The replacement is the `tml-renderers`
+package, with `tinker_cookbook.model_info.get_default_renderer` and
+`tinker_cookbook.messages`. tinker-cookbook 0.8 does not have these two
+names.
+
 All offline tests also pass with the lowest versions that `pyproject.toml`
 permits: camel-ai 0.2.90, tinker 0.43.0, tinker-cookbook 0.8.2, openai 1.99.2,
 pydantic 2.10.6, torch 2.10.0, and mcp 1.3.0, on Python 3.11. A CI job tests
@@ -402,8 +413,8 @@ The Hugging Face Qwen3 template gives this text. We examined it with
 
     <think>\nI should call add.\n</think>\n\n<tool_call>...
 
-`Qwen3Renderer.build_supervised_example` in tinker-cookbook 0.8.2 and 0.8.4
-gives one newline more:
+`Qwen3Renderer.build_supervised_example` in tinker-cookbook 0.8.2, 0.8.4,
+0.8.5, and 0.9.0 gives one newline more:
 
     <think>\nI should call add.\n</think>\n\n\n<tool_call>...
 

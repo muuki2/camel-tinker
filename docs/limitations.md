@@ -8,9 +8,9 @@ Read this page before you use camel-tinker for important work.
   inference.** The endpoint returns only text. Thus, `train` renders these
   turns again with the tinker-cookbook renderer. We found two differences:
   - For Qwen3 thinking models, tinker-cookbook adds one newline more than the
-    Hugging Face template. We found this in versions 0.8.2 and 0.8.4. This
-    newline comes before a tool call that follows reasoning. The trained model
-    then learns a format that the model did not write.
+    Hugging Face template. We found this in versions 0.8.2, 0.8.4, 0.8.5, and
+    0.9.0. This newline comes before a tool call that follows reasoning. The
+    trained model then learns a format that the model did not write.
   - For `Qwen/Qwen3.5-4B`, the endpoint and the tinker-cookbook renderer
     declare a tool differently. In the live test, the endpoint counted 9 more
     prompt tokens than the renderer for the same request with one tool. Thus,
@@ -30,6 +30,13 @@ Read this page before you use camel-tinker for important work.
   with `Qwen/Qwen3.5-4B` and with `Qwen/Qwen4-35B-A3B`, on the two transports.
   We tested no other model on the live service. For the results, see
   [Live test results](api-notes.md#live-test-results-2026-12-21).
+- **camel-tinker does not operate with tinker-cookbook 0.10 or later.**
+  camel-tinker uses the module `tinker_cookbook.renderers`. tinker-cookbook
+  0.9 warns that version 0.10 removes this module. Thus, camel-tinker requires
+  a tinker-cookbook version before 0.10. With tinker-cookbook 0.9, the import
+  of camel-tinker gives a `DeprecationWarning`, and the results do not change.
+  A later version of camel-tinker will use the renderers of the
+  `tml-renderers` package.
 - **Tinker does not sample from each model that it trains.** On 2026-12-21,
   `Qwen/Qwen3-8B` was trainable but not sampleable. Thus, an agent cannot use
   this model, and no model with the `qwen3` renderer is available for agents.

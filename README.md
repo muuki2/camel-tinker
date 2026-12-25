@@ -92,7 +92,7 @@ pip install "camel-tinker @ git+https://github.com/muuki2/camel-tinker"
 ```
 
 To install a release from GitHub, add its tag to the URL, for example
-`@v0.2.1`.
+`@v0.2.2`.
 
 ## Quickstart
 
@@ -265,8 +265,11 @@ records each change. The public API is the list of names in
 
 CI runs the tests on Python 3.11, 3.12, and 3.13. It uses the newest versions
 of the dependencies and the lowest versions that the package permits. On
-2026-12-21, these were camel-ai 0.2.90, tinker 0.43.0, and tinker-cookbook
-0.8.2 and 0.8.4.
+2026-12-25, these were camel-ai 0.2.90, tinker 0.43.0, and tinker-cookbook
+0.8.2 and 0.9.0.
+
+camel-tinker requires a tinker-cookbook version before 0.10. See
+[Limitations](https://github.com/muuki2/camel-tinker/blob/main/docs/limitations.md).
 
 ## Contribute and report problems
 
