@@ -101,7 +101,10 @@ def resolve_renderer_name(base_model: str, renderer_name: str | None = None) -> 
     """
     if renderer_name:
         return renderer_name
-    return model_info.get_recommended_renderer_name(base_model)
+    # tinker-cookbook 0.9 gives this function through a module ``__getattr__``, so a
+    # type checker sees ``Any``. The annotation keeps the type.
+    recommended: str = model_info.get_recommended_renderer_name(base_model)
+    return recommended
 
 
 def load_renderer(base_model: str, renderer_name: str | None = None) -> Renderer:

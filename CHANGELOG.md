@@ -8,7 +8,8 @@ This file records all important changes to this project. The format follows
 
 ## [0.2.2] - 2026-12-25
 
-This version changes one requirement. The code is the code of version 0.2.0.
+This version changes one requirement. The behavior is the behavior of version
+0.2.0.
 
 ### Changed
 
@@ -18,6 +19,11 @@ This version changes one requirement. The code is the code of version 0.2.0.
   versions cannot operate with tinker-cookbook 0.10. With the limit, an
   installation gets a version of tinker-cookbook that operates.
 - All offline tests pass with tinker-cookbook 0.9.0.
+
+### Fixed
+
+- The type check (`mypy`) passes with tinker-cookbook 0.9.0. One return value
+  had the type `Any` with this version.
 
 ### Known issues
 
