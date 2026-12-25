@@ -118,16 +118,15 @@ Read "Changed" before you upgrade.
 The known issues of version 0.2.0 apply to this version too, with these
 changes:
 
-- **Version 0.3.0 is not yet tested on the Tinker service.** The live tests of
-  2026-12-21 ran with version 0.2. The offline tests pass.
 - We could not test tinker-cookbook 0.10, because it was not released on
   2026-12-25. camel-tinker uses no name that tinker-cookbook 0.9.0 marks as
   deprecated.
-- For `Qwen/Qwen3.5-4B` and version 0.2, the `"openai"` endpoint and the
-  renderer did not count the same number of prompt tokens for a request with a
-  tool. The new renderer writes the tool declaration in the form that agrees
-  with the counts of the endpoint. We did not measure this on the live
-  service.
+- The live tests ran with two models, `Qwen/Qwen3.5-4B` and
+  `Qwen/Qwen4-35B-A3B`, on 2026-12-25. The ten tests passed with each model.
+- In version 0.1.0, the two transports declared a tool in a different form
+  for `Qwen/Qwen3.5-4B`. We no longer see this difference. In the live tests,
+  the endpoint and the renderer counted the same number of prompt tokens for
+  the same request. We cannot see the prompt of the server.
 
 ## [0.2.1] - 2026-12-21
 

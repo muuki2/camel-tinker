@@ -188,20 +188,23 @@ TINKER_BASE_MODEL=Qwen/Qwen3.5-4B python examples/minimal_loop.py --train
 
 The script samples from Tinker in the two modes. Sampling costs money.
 
-On 2026-12-21, version 0.2.0 of the script printed this plan for its four
-questions, with `Qwen/Qwen4-35B-A3B`. Version 0.3 prints the settings of the
-renderer in the place of the name `qwen4_high_reasoning`:
+The plan is one paragraph. On 2026-12-25, the live tests printed this plan for
+a small run with `Qwen/Qwen3.5-4B`:
 
 ```text
-4 conversations (4 train, 0 validation) -> 8 train and 0 validation examples
-(0 skipped). Per epoch: 3311 train tokens (441 with loss), 0 validation tokens.
-2 epoch(s) x 2 step(s) of up to 4 examples = 6622 tokens; cap 50000 (within
-budget). Renderer: qwen4_high_reasoning. Compared with inference: 8 of 8
-examples are exact, 0 have a different prompt.
+2 conversations (1 train, 1 validation) -> 2 train and 2 validation examples
+(0 skipped). Per epoch: 851 train tokens (134 with loss), 875 validation
+tokens. 2 epoch(s) x 2 step(s) of up to 1 examples = 3452 tokens; cap 20000
+(within budget). Renderer: Qwen35(strip_thinking_from_history=True,
+enable_thinking=True). Compared with inference: 4 of 4 examples are exact, 0
+have a different prompt.
 ```
 
-The last sentence of the plan is the comparison with inference. Sampling for
-these four questions used 2,878 prompt tokens and 441 response tokens.
+The last sentence of the plan is the comparison with inference.
+
+For the cost of the script: on 2026-12-21, with version 0.2 and
+`Qwen/Qwen4-35B-A3B`, the script with `--train` used 2,878 prompt tokens, 441
+response tokens, and 6,622 training tokens.
 
 ## Features
 
@@ -229,10 +232,10 @@ these four questions used 2,878 prompt tokens and 441 response tokens.
 
 ## Tested models
 
-| Model | Default renderer | Offline tests | Live tests |
+| Model | Default renderer | Offline tests | Live tests on 2026-12-25 |
 | --- | --- | --- | --- |
-| `Qwen/Qwen3.5-4B` | `Qwen35` | Yes | Version 0.2: 10 of 10 passed on 2026-12-21. Version 0.3: not run. |
-| `Qwen/Qwen4-35B-A3B` | `Qwen4` | Yes | Version 0.2: 10 of 10 passed on 2026-12-21. Version 0.3: not run. |
+| `Qwen/Qwen3.5-4B` | `Qwen35` | Yes | 10 of 10 passed |
+| `Qwen/Qwen4-35B-A3B` | `Qwen4` | Yes | 10 of 10 passed |
 | `Qwen/Qwen3.8-27B` | `Qwen38` | Yes | Not run |
 | `Qwen/Qwen3-8B` | `Qwen3` | Yes | Not possible. On 2026-12-21, Tinker did not sample from this model. |
 
@@ -240,6 +243,10 @@ The offline tests make sure that the training examples are the same as the
 inference prompts and the sampled tokens, token by token. They use the real
 renderers with their real tokenizers. The live tests make sure of this on the
 Tinker service.
+
+In the live tests, each training example of the native transport was exact.
+For the two models, the Tinker OpenAI-compatible endpoint and the renderer also
+counted the same number of prompt tokens for the same request.
 
 Version 0.3 uses the renderers of `tml-renderers`. Version 0.2 used the
 renderers of tinker-cookbook 0.8. For `Qwen/Qwen4-35B-A3B`, the two give the

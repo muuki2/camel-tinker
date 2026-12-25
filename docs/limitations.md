@@ -15,24 +15,20 @@ Read this page before you use camel-tinker for important work.
     renderers. But the model can write a turn in a different form, for example
     with other spaces in the arguments of a tool call. The renderer writes one
     form only.
-  - We did not compare the prompt of the server with the prompt of the renderer
-    for version 0.3. With version 0.2 and `Qwen/Qwen3.5-4B`, the endpoint
-    counted 9 more prompt tokens than the renderer of tinker-cookbook 0.8, for
-    a request with one tool. The renderer of `tml-renderers` writes 9 more
-    tokens than that renderer for the tool of our comparison. Thus, we expect
-    that the two prompts agree now. This is not a measured result. Until we
-    measure it, use a checkpoint with the transport that recorded its training
-    data, if you can.
+  - We cannot see the prompt of the server. We can only compare the number of
+    prompt tokens. In the live tests of 2026-12-25, the endpoint and the
+    renderer counted the same number for the same request with one tool. This
+    was true for `Qwen/Qwen3.5-4B` (331 and 388 tokens for two requests) and
+    for `Qwen/Qwen4-35B-A3B` (233 and 291 tokens). With version 0.2 and
+    `Qwen/Qwen3.5-4B`, the endpoint counted 9 tokens more than the renderer.
+    Equal counts do not prove equal prompts.
 
   For more data, see [API notes](api-notes.md). If you train on the records, use the
   native transport.
-- **Version 0.3 is not yet tested on the Tinker service.** On 2026-12-21, the
-  live tests passed with `Qwen/Qwen3.5-4B` and with `Qwen/Qwen4-35B-A3B`, on
-  the two transports. That was version 0.2, with the renderers of
-  tinker-cookbook 0.8. We tested no other model on the live service. For the
-  results, see [Live test results](api-notes.md#live-test-results-2026-12-21).
-  For version 0.3, we have the offline tests only. For `Qwen/Qwen4-35B-A3B`, the
-  old renderer and the new renderer gave the same tokens in our comparison.
+- **The live tests ran with two models.** On 2026-12-25, the live tests passed
+  with `Qwen/Qwen3.5-4B` and with `Qwen/Qwen4-35B-A3B`, on the two transports.
+  We tested no other model on the live service. For the results, see
+  [Live test results](api-notes.md#live-test-results-2026-12-25).
 - **Records and checkpoints of version 0.2 are not exact with version 0.3.**
   - A record of version 0.2 names its renderer, for example `qwen3_5`. Version
     0.3 does not know these names. Thus, `train` renders the turns of such a

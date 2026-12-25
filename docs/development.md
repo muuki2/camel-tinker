@@ -70,11 +70,10 @@ of rank 4 for two epochs. Then two runs of one epoch continue from this
 adapter. Each run has a maximum of 20,000 training tokens. The checkpoints
 expire after one hour.
 
-On 2026-12-21, the ten live tests passed with `Qwen/Qwen3.5-4B` and with
-`Qwen/Qwen4-35B-A3B`. That was version 0.2. The run with `Qwen/Qwen3.5-4B` made
-16 sampling requests, with approximately 3,950 prompt tokens and 1,060 response
-tokens. It used 6,676 training tokens. It took five minutes. Version 0.3 is
-not yet tested on the live service.
+On 2026-12-25, the ten live tests passed with `Qwen/Qwen3.5-4B` and with
+`Qwen/Qwen4-35B-A3B`. The run with `Qwen/Qwen3.5-4B` made 16 sampling requests.
+The recorder recorded 11 of them, with 3,606 prompt tokens and 792 response
+tokens. The run used 5,154 training tokens. It took five minutes.
 
 The test configuration removes the value of `TINKER_API_KEY` from the test
 reports. With `-s`, pytest does not capture the output of a test. Thus, do not

@@ -10,8 +10,9 @@ see [Live test results](#live-test-results-2026-12-21).
 
 On 2026-12-25, we changed camel-tinker to the renderers of `tml-renderers`
 (version 0.3.0), and we examined tinker-cookbook 0.9.0 and tml-renderers 0.5.3.
-The live tests of 2026-12-21 ran with version 0.2 and the renderers of
-tinker-cookbook 0.8. Version 0.3 is not yet tested on the live service.
+Then we ran the live tests again. For the results, see
+[Live test results](#live-test-results-2026-12-25). The live tests of
+2026-12-21 ran with version 0.2 and the renderers of tinker-cookbook 0.8.
 
 Each item that comes from the original list of assumptions has one of these
 labels:
@@ -20,6 +21,7 @@ labels:
 - **Assumption: incorrect.** The source code does not agree. The item gives
   the correct data.
 - **Verified on the live service.** The live tests of 2026-12-21 showed it.
+  The live tests passed again on 2026-12-25, with version 0.3.
 
 ## Versions
 
@@ -535,16 +537,79 @@ the same number of prompt tokens: 233 and 285.
 
 **Version 0.3.** The `Qwen35` renderer of tml-renderers writes the full object
 without the `strict` field. In the table, this is the form that agrees with
-the counts of the endpoint. In our comparison of the old and the new
-renderers, the new renderer wrote 9 tokens more for one tool. The endpoint
-also counted 9 tokens more than the old renderer. Thus, we expect that the
-renderer and the endpoint agree for `Qwen/Qwen3.5-4B` in version 0.3. We did
-not measure this on the live service.
+the counts of the endpoint. In the live tests of 2026-12-25, the renderer and
+the endpoint counted the same number of prompt tokens for `Qwen/Qwen3.5-4B`:
+331 and 331 for the first request, and 388 and 388 for the second request.
+These are the counts of the endpoint in the table. We did not see the prompt
+of the server. Thus, this is a conclusion from the counts.
+
+## Live test results (2026-12-25)
+
+These results are for camel-tinker 0.3.0, with the renderers of tml-renderers
+0.5.3.
+
+We ran `tests/test_live.py` with two models, on Python 3.12, with camel-ai
+0.2.90, tinker 0.43.0, tinker-cookbook 0.9.0, tml-renderers 0.5.3, and openai
+3.73.0. The ten tests passed with each model.
+
+| | `Qwen/Qwen3.5-4B` | `Qwen/Qwen4-35B-A3B` |
+| --- | --- | --- |
+| Renderer | `Qwen35`, default settings | `Qwen4`, default settings |
+| Result | 10 passed in 277 seconds | 10 passed in 363 seconds |
+| Examples that are exact | All | All |
+| Sampling requests | 16 | 16 |
+| Recorded requests | 11 | 11 |
+| Prompt tokens of the recorded requests | 3,606 | 2,625 |
+| Response tokens of the recorded requests | 792 | 509 |
+| Training tokens of the first run | 3,452 | 2,518 |
+| Training tokens of each of the two continued runs | 851 | 668 |
+| Loss of the base model for the first example | 0.256 | 0.974 |
+| Loss for the same example at the start of a continued run | 0.024 | 0.557 |
+| Prompt tokens for the first request, endpoint and renderer | 331 and 331 | 233 and 233 |
+| Prompt tokens for the second request, endpoint and renderer | 388 and 388 | 291 and 291 |
+
+What the runs showed, for the two models:
+
+- **The training prompts were the prompts that Tinker sampled from.** The plan
+  reported `num_exact_examples` equal to the number of examples and
+  `num_prompt_mismatches` equal to 0. This was true for each of the three
+  native runs: 2 of 2 examples, 2 of 2 examples, and 4 of 4 examples.
+- **The end token.** Each recorded response of the native transport that the
+  token limit did not stop ended with the end token. The termination was
+  `stop_sequence` for each of them.
+- **Tool calls on the native transport.** The model wrote the tool call in the
+  XML format. The parser read it, and CAMEL ran the tool. The ID of the call
+  was `functions.add:0`.
+- **The endpoint and the renderer.** For the same request with one tool, the
+  endpoint and the renderer counted the same number of prompt tokens. With
+  version 0.2, the counts for `Qwen/Qwen3.5-4B` were 331 and 322. See
+  [Tool declaration difference](#tool-declaration-difference).
+- **Training.** `train` ran four steps in two epochs with a validation pass.
+  `tokens_used` was equal to `plan.planned_tokens`.
+- **Training that continues from a checkpoint.** One run continued from the
+  sampler path, and one run continued from the state path. The loss of the
+  first step was the same number for the two, and it was smaller than the loss
+  of the base model for the same example.
+- **The checkpoint.** `create_tinker_model` loaded the checkpoint with
+  `renderer=result.renderer_config`, on the native transport. The `"openai"`
+  transport loaded the checkpoint path also. The two transports sampled from
+  it.
+- **A response that stops at `max_tokens`.** For `Qwen/Qwen3.5-4B`, the two
+  choices of the request with `n=2` stopped in the reasoning, at 48 tokens.
+  The parser did not read them. The full text was in `content`, and
+  `finish_reason` was `"length"`. For `Qwen/Qwen4-35B-A3B`, the two choices
+  were complete.
+
+We did not run `examples/minimal_loop.py` with version 0.3 on the live
+service. The offline test of the example passes.
+
+What the live tests do not operate is the same as on 2026-12-21. See the end
+of the next section.
 
 ## Live test results (2026-12-21)
 
 These results are for camel-tinker 0.2, with the renderers of tinker-cookbook
-0.8.2. Version 0.3 is not yet tested on the live service.
+0.8.2.
 
 We ran `tests/test_live.py` with two models, on Python 3.12, with
 tinker-cookbook 0.8.2, tinker 0.43.0, and camel-ai 0.2.90. The ten tests
