@@ -19,7 +19,8 @@ Read "Changed" before you upgrade.
 - **The renderers come from `tml-renderers`.** The native transport and
   `train` use the renderers of this package, with the conversion functions of
   tinker-cookbook 0.9.
-  - The requirements are `tinker-cookbook>=0.9` and `tml-renderers>=0.5.3`.
+  - The requirements are `tinker-cookbook>=0.9`, `tml-renderers>=0.5.3`, and
+    `torch>=2.11`. `tml-renderers` 0.5.3 does not import with torch 2.10.
   - A renderer contains its tokenizer. Thus, the native transport and `train`
     do not download a tokenizer from Hugging Face.
   - The default renderer of a base model comes from the registry of

@@ -40,7 +40,7 @@ pass with them.
 
 All offline tests also pass with the lowest versions that `pyproject.toml`
 permits: camel-ai 0.2.90, tinker 0.43.0, tinker-cookbook 0.9.0, tml-renderers
-0.5.3, openai 1.99.2, pydantic 2.10.6, torch 2.10.0, and mcp 1.3.0, on Python
+0.5.3, openai 1.99.2, pydantic 2.10.6, torch 2.11.0, and mcp 1.3.0, on Python
 3.11. A CI job tests these versions.
 
 Versions 0.1 and 0.2 of camel-tinker used the renderers of tinker-cookbook
@@ -84,6 +84,13 @@ Sources:
   - On 2026-12-21, the `master` branch of camel-ai declares
     `openai>=1.86.0,<3`. The lower limit is thus still incorrect. camel-ai
     0.2.90 has no upper limit, and all tests pass with openai 3.74.1.
+- **tml-renderers 0.5.3 does not import with torch 2.10.**
+  - tinker-cookbook 0.9.0 declares `torch>=2.10`. tml-renderers declares no
+    requirements.
+  - With torch 2.10.0, `import tml_renderers` raises `ImportError`:
+    `tml_renderers requires PyTorch >= 2.11 with its stable ABI`. A CI job
+    showed this on 2026-12-25.
+  - Thus, the requirements of camel-tinker contain `torch>=2.11`.
 - **Direct imports.** camel-tinker imports `tinker`, `torch`, `pydantic`, and
   `tml_renderers`. The requirements name them, although tinker-cookbook and
   openai install them too.

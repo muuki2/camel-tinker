@@ -40,7 +40,9 @@ dependencies = [
     # only from 1.99.2 (ChatCompletionMessageFunctionToolCall).
     "openai>=1.99.2",
     "pydantic>=2",
-    "torch",
+    # tml-renderers 0.5.3 does not import with a torch version before 2.11. Its
+    # error is "missing stable-ABI symbol". tinker-cookbook 0.9.0 permits 2.10.
+    "torch>=2.11",
     # camel-ai 0.2.90 imports mcp.server.FastMCP, which mcp 2.x removed. Without
     # this limit, `from camel.agents import ChatAgent` raises ImportError.
     # Remove the limit when camel-ai supports mcp 2.x.

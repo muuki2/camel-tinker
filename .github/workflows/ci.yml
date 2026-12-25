@@ -69,8 +69,8 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip uv
-          # CPU-only torch, at the lowest version that tinker-cookbook accepts.
-          uv pip install --system --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0"
+          # CPU-only torch, at the lowest version that pyproject.toml permits.
+          uv pip install --system --index-url https://download.pytorch.org/whl/cpu "torch==2.11.0"
           uv pip install --system --resolution lowest-direct -e ".[dev]"
           uv pip list --system | grep -iE "^(camel-ai|tinker|tinker-cookbook|tml-renderers|openai|pydantic|torch|mcp) "
 
