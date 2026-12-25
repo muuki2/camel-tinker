@@ -6,10 +6,12 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
-The next version is 0.3.0. It changes camel-tinker to the renderers of the
-`tml-renderers` package. tinker-cookbook 0.9.0 warns that version 0.10 removes
-the renderers that camel-tinker 0.1 and 0.2 use. Thus, those versions do not
-operate with tinker-cookbook 0.10.
+## [0.3.0] - 2026-12-25
+
+This version changes camel-tinker to the renderers of the `tml-renderers`
+package. tinker-cookbook 0.9.0 warns that version 0.10 removes the renderers
+that camel-tinker 0.1 and 0.2 use. Thus, those versions do not operate with
+tinker-cookbook 0.10.
 
 This version changes the API, the records, and the prompts of some models.
 Read "Changed" before you upgrade.
@@ -278,7 +280,8 @@ This is the first version.
   `"openai"` transport again, so this newline affects that data. The native
   transport is not affected.
 
-[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/muuki2/camel-tinker/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/muuki2/camel-tinker/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/muuki2/camel-tinker/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/muuki2/camel-tinker/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/muuki2/camel-tinker/releases/tag/v0.1.0

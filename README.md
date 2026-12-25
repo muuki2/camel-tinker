@@ -59,11 +59,6 @@ You need these items:
   calls to Tinker. For the account and the key, see the
   [Tinker documentation](https://tinker-docs.thinkingmachines.ai).
 
-> **This page describes version 0.3.0, which is not on PyPI yet.** PyPI has
-> version 0.2.1. That version selects the renderer with `renderer_name=`, and
-> it does not operate with tinker-cookbook 0.10. To use version 0.3.0 now,
-> install the newest code from GitHub (see below).
-
 1. Install camel-tinker:
 
    ```bash
@@ -99,7 +94,7 @@ pip install "camel-tinker @ git+https://github.com/muuki2/camel-tinker"
 ```
 
 To install a release from GitHub, add its tag to the URL, for example
-`@v0.2.1`.
+`@v0.3.0`.
 
 ## Quickstart
 
