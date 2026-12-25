@@ -64,6 +64,59 @@ camel-tinker 0.2 selected a renderer with `renderer_name=`, for example
 `"qwen3_5_disable_thinking"`. The renderers of `tml-renderers` have no names.
 For the changes, see the [changelog](../CHANGELOG.md).
 
+## Reasoning in the history
+
+A model with reasoning writes its reasoning before each response. CAMEL
+removes the reasoning of a turn when it sends the history to the model. Thus,
+a CAMEL agent does not see its earlier reasoning.
+
+With `send_reasoning=True`, the backend sends the reasoning back:
+
+```python
+model = create_tinker_model("Qwen/Qwen3.8-27B", send_reasoning=True, recorder=recorder)
+```
+
+- The backend remembers the reasoning of each response that it gave. When the
+  turn comes back in a later request, the backend puts the reasoning into the
+  turn again.
+- The renderer then decides which reasoning stays in the prompt:
+
+  | Renderer | Reasoning that stays in the prompt |
+  | --- | --- |
+  | `Qwen3`, `Qwen35` | The reasoning of the tool rounds that follow the last user message. |
+  | `Qwen38`, `Qwen4`, `Qwen35(strip_thinking_from_history=False)` | All reasoning. |
+
+- For the turns with reasoning that stays, the prompt of a turn starts with the
+  prompt of the turn before it and with the tokens that the model sampled
+  there. `tests/test_reasoning.py` examines this token by token, with a real
+  CAMEL agent and the Qwen3, Qwen3.5, Qwen3.8, and Qwen4 renderers.
+- The records have the reasoning in their messages. `build_conversations` sets
+  `"reasoning_sent": True` on these turns, and `train` makes the same prompts.
+- The default token counter of the backend counts the reasoning also. Thus,
+  CAMEL keeps the context below its token limit. Your own `token_counter=`
+  does not get the reasoning that the backend adds. With it, CAMEL counts
+  fewer tokens than the request has.
+- The requests have more prompt tokens, because they contain the reasoning.
+
+The option changes the prompts that the model gets. The default is `False`,
+which is the behavior of camel-tinker 0.3.
+
+The backend identifies a turn by the conversation before it and by its text
+and its tool calls. These rules apply:
+
+- A turn gets its reasoning back only from the backend that made it. Use one
+  backend for one agent.
+- If CAMEL changes the history, the turns after the change get no reasoning.
+  An example is a context summary. The conversation then continues without the
+  earlier reasoning, and the records show this.
+- A backend keeps the reasoning of 10,000 turns. Then it removes the turns
+  that it did not use for the longest time.
+- The `"openai"` transport does not accept the option. With it, the transport
+  raises `ValueError`.
+
+To use the clients without `create_tinker_model`, see
+`camel_tinker.reasoning.ReasoningClient`.
+
 ## The API key
 
 Put your Tinker API key in the environment variable `TINKER_API_KEY`. A Tinker

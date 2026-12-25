@@ -6,6 +6,39 @@ This file records all important changes to this project. The format follows
 
 ## [Unreleased]
 
+The next version is 0.4.0. It adds an option that sends the reasoning of the
+earlier turns back to the model. The default behavior does not change.
+
+### Added
+
+- `create_tinker_model(..., send_reasoning=True)` for the native transport.
+  CAMEL removes the reasoning of a turn when it sends the history to the model.
+  With the option, the backend remembers the reasoning of each response, and it
+  puts the reasoning into the turn again in later requests.
+  - The renderer decides which reasoning stays in the prompt. `Qwen3` and
+    `Qwen35` keep the reasoning of the tool rounds that follow the last user
+    message. `Qwen38` and `Qwen4` keep all reasoning.
+  - For these turns, the prompt of a turn starts with the prompt of the turn
+    before it and with the tokens that the model sampled there. Thus, a
+    program can train a conversation with reasoning as one sequence.
+  - The records have the reasoning in their messages. `build_conversations`
+    sets `"reasoning_sent": True`, and `train` makes the prompts of inference.
+  - The requests have more prompt tokens.
+- `camel_tinker.reasoning`: `ReasoningMemory`, `ReasoningClient`, and
+  `AsyncReasoningClient`, which do this work for a client that has the shape
+  of an OpenAI client.
+- `TokenizerTokenCounter` counts the `reasoning_content` of a message. With
+  `send_reasoning=True`, the counter of the backend also counts the reasoning
+  that the backend adds. Thus, CAMEL keeps the context below its token limit.
+
+### Known issues
+
+- We tested `send_reasoning` only offline, with the real renderers and a real
+  CAMEL agent. We did not examine how a model behaves with its earlier
+  reasoning in the prompt.
+- If CAMEL changes the history of an agent, for example with a context
+  summary, the turns after the change get no reasoning back.
+
 ## [0.3.0] - 2026-12-25
 
 This version changes camel-tinker to the renderers of the `tml-renderers`

@@ -405,7 +405,17 @@ Files:
   - `Qwen35(strip_thinking_from_history=False)`, `Qwen38`, and `Qwen4` keep
     the two.
   - CAMEL does not send reasoning back. Thus, a CAMEL agent has no reasoning
-    in its requests.
+    in its requests, if the backend does not put it back
+    (`send_reasoning=True`).
+  - With the reasoning in the request, the prompt of a tool round starts with
+    the prompt of the turn before it and with the tokens that the model
+    sampled there. This applies to the four renderers. `Qwen38` and `Qwen4`
+    keep this property after a new user message. `Qwen3` and `Qwen35` do not,
+    because they remove the earlier reasoning there.
+  - CAMEL counts the context of an agent with
+    `token_counter.count_tokens_from_messages(messages)` on the full list of
+    messages (`ScoreBasedContextCreator.create_context`). Thus, the counter of
+    the backend can count the reasoning that the backend adds.
 - **Stop sequences.** `renderer.stop()` returns token IDs, strings, one
   string, or `None`. All renderers of version 0.5.3 return token IDs, apart
   from `Inkling2RoleColon`. That renderer returns the string `"\n\nUser:"`.

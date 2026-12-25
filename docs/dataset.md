@@ -43,9 +43,11 @@ conversations = build_conversations("runs/t.jsonl", transform=strip_hint)
 - CAMEL does not send the reasoning of an assistant back to the model.
   `build_conversations` gets the reasoning from the recorded responses. It also
   attaches the sampled token IDs.
-- If your program does send the reasoning back, `build_conversations` sets
+- If the requests do have the reasoning, `build_conversations` sets
   `"reasoning_sent": True` on that turn. Training then keeps the reasoning in
-  the history, as the model saw it.
+  the history, as the model saw it. `create_tinker_model(...,
+  send_reasoning=True)` sends the reasoning back. See
+  [Transports](transports.md#reasoning-in-the-history).
 - Some assistant turns do not come from a recorded response, for example text
   that a program wrote into the memory of an agent. `build_conversations` keeps
   these turns as context and sets `"trainable": False` on them.

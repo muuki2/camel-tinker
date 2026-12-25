@@ -218,6 +218,9 @@ response tokens, and 6,622 training tokens.
 - **A dataset for each agent.** `build_conversations` makes one conversation
   for each agent in each run. It keeps the tool calls, the tool results, and
   the reasoning.
+- **Reasoning in the history.** CAMEL removes the reasoning of a turn from the
+  history. With `send_reasoning=True`, the native transport sends it back to
+  the model, and training makes the same prompts.
 - **Training with a plan.** `train` supports a validation split, a dry run, and
   a hard limit on training tokens. The plan compares each example with
   inference.

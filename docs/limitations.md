@@ -42,7 +42,8 @@ Read this page before you use camel-tinker for important work.
   - For Qwen3 and Qwen3.5, the new renderer keeps the reasoning of the tool
     rounds that follow the last user message. The renderer of version 0.2
     removed it. This applies only if the caller sends the reasoning back.
-    CAMEL does not send it back. Thus, this changes nothing for a CAMEL agent.
+    CAMEL does not send it back. Thus, this changes nothing for a CAMEL agent,
+    if you do not set `send_reasoning=True`.
 - **camel-tinker requires tinker-cookbook 0.9 or later, and it uses its new
   modules.** These modules are `tinker_cookbook.messages`,
   `tinker_cookbook.parsing`, and
@@ -107,6 +108,18 @@ Read this page before you use camel-tinker for important work.
 - **Each assistant turn is one example.** This gives the exact inference prompt
   for each turn. But the token cost increases with the square of the number of
   turns. A future version can pack turns for the renderers that permit it.
+  With `send_reasoning=True`, the examples of the turns with reasoning permit
+  it: each example starts with the example before it.
+- **`send_reasoning` needs a history that CAMEL does not change.** If CAMEL
+  changes the history, for example with a context summary, the turns after
+  the change get no reasoning back. camel-ai 0.2.90 also changes the sequence
+  of the history in the second step of an agent whose first step had two tool
+  rounds (<https://github.com/camel-ai/camel/issues/4340>). Training stays
+  exact in these cases, because the records have the messages as the model got
+  them.
+- **We tested `send_reasoning` only offline.** The offline tests use the real
+  renderers and a real CAMEL agent. They do not show how a model behaves with
+  its earlier reasoning in the prompt.
 - **The CAMEL token counts are approximate.** CAMEL uses these counts to manage
   the context. With the native transport, the count uses the model tokenizer
   and a fixed number of tokens for each message. With the `"openai"` transport,

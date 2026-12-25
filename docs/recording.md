@@ -17,7 +17,8 @@ Each model call adds one record to the file. A record has these fields:
 - `timestamp`, `seq`: the time and the order of the call.
 - `transport`, `method`, `model`: the transport, the client method, and the
   model name.
-- `messages`, `tools`, `params`: the request.
+- `messages`, `tools`, `params`: the request. With `send_reasoning=True`, the
+  messages have the reasoning that the backend put into them.
 - `response`: the response message, with `tool_calls` and `reasoning_content`.
 - `finish_reason`, `usage`, `latency_s`, `error`: the result of the call.
 - `tinker`: data from the native transport. Other transports leave this field
