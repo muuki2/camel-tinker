@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Each Monday at 06:00 UTC. A new version of a dependency can break the
+    # package although the code did not change.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -67,7 +72,7 @@ jobs:
           # CPU-only torch, at the lowest version that tinker-cookbook accepts.
           uv pip install --system --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0"
           uv pip install --system --resolution lowest-direct -e ".[dev]"
-          uv pip list --system | grep -iE "^(camel-ai|tinker|tinker-cookbook|openai|pydantic|torch|mcp) "
+          uv pip list --system | grep -iE "^(camel-ai|tinker|tinker-cookbook|tml-renderers|openai|pydantic|torch|mcp) "
 
       - name: Pytest
         env:
@@ -77,3 +82,17 @@ jobs:
           HTTPS_PROXY: http://127.0.0.1:9
           NO_PROXY: ""
         run: pytest
+
+  docker:
+    # The Dockerfile is a part of the documentation. This job makes sure that it
+    # builds, and that the checks pass in a container that has no network.
+    name: checks in the Docker image (no network)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: docker build -t camel-tinker-test .
+
+      - name: Run
+        run: docker run --rm --network none camel-tinker-test

@@ -1,0 +1,20 @@
+# Keep the build context small, and keep local files out of the image.
+.git
+.github
+.venv
+venv
+.drafts
+.env
+.env.*
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+build
+dist
+*.egg-info
+logs
+runs
+trajectories
+*.log
+*.jsonl
