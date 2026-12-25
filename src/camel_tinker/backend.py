@@ -13,6 +13,7 @@ from camel.utils import BaseTokenCounter
 from openai import AsyncOpenAI, OpenAI
 
 from .native import DEFAULT_MAX_TOKENS, AsyncTinkerChatClient, SamplingClientLike, TinkerChatClient
+from .reasoning import AsyncReasoningClient, ReasoningClient, ReasoningMemory
 from .recorder import TrajectoryRecorder
 from .rendering import Renderer, load_renderer
 
@@ -53,9 +54,10 @@ class TokenizerTokenCounter(BaseTokenCounter):
     """CAMEL token counter that uses the tokenizer of the model.
 
     CAMEL uses the counter to keep the context of an agent below its token limit.
-    The message counts are approximate. The counter counts the tokens of the text
-    and of the tool calls of each message. Then it adds a fixed number of tokens
-    for each message, for the chat template.
+    The message counts are approximate. The counter counts the tokens of the
+    text, of the reasoning (``reasoning_content``) and of the tool calls of each
+    message. Then it adds a fixed number of tokens for each message, for the chat
+    template.
 
     Args:
         tokenizer: The tokenizer of a renderer (``renderer.tokenizer``), with
@@ -63,17 +65,32 @@ class TokenizerTokenCounter(BaseTokenCounter):
             type, with ``encode`` and ``decode``, is also correct.
         per_message_overhead: The number of tokens that the counter adds for each
             message, for the template markers.
+        reasoning_memory: The memory of a backend that sends the reasoning back
+            (``send_reasoning``). The counter then also counts the reasoning that
+            the backend adds to the messages. Without it, CAMEL would count fewer
+            tokens than the request has.
     """
 
-    def __init__(self, tokenizer: Any, per_message_overhead: int = 4) -> None:
+    def __init__(
+        self,
+        tokenizer: Any,
+        per_message_overhead: int = 4,
+        reasoning_memory: ReasoningMemory | None = None,
+    ) -> None:
         self._tokenizer = tokenizer
         self._overhead = per_message_overhead
+        self._reasoning_memory = reasoning_memory
 
     def count_tokens_from_messages(self, messages: Sequence[Mapping[str, Any]]) -> int:
         """Count the tokens in messages that have the OpenAI format."""
+        if self._reasoning_memory is not None:
+            messages = self._reasoning_memory.restore(messages)
         total = 0
         for message in messages:
             total += self._overhead
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str):
+                total += len(self.encode(reasoning))
             content = message.get("content")
             if isinstance(content, str):
                 total += len(self.encode(content))
@@ -105,6 +122,7 @@ def create_tinker_model(
     transport: Transport = "native",
     base_model: str | None = None,
     renderer: Renderer | Mapping[str, Any] | None = None,
+    send_reasoning: bool = False,
     model_config_dict: Mapping[str, Any] | None = None,
     recorder: TrajectoryRecorder | None = None,
     agent_id: str | None = None,
@@ -151,6 +169,15 @@ def create_tinker_model(
             ``TrainResult.renderer_config``. Use the same renderer for training.
             The OpenAI transport does not accept a renderer, because the Tinker
             server applies the chat template.
+        send_reasoning: Send the reasoning of the earlier assistant turns back
+            to the model (native transport). CAMEL removes the reasoning from
+            the history. With ``True``, the backend remembers the reasoning of
+            each response that it gave, and it puts the reasoning into the turn
+            again when the turn comes back in a later request. The renderer
+            then decides which reasoning stays in the prompt. The records have
+            the reasoning in their messages, thus training makes the same
+            prompts. The default token counter counts the reasoning also. See
+            ``docs/transports.md``. The OpenAI transport does not accept it.
         model_config_dict: Default values for each request, for example
             ``{"temperature": 0.7, "max_tokens": 1024}``.
         recorder: If you give a recorder, it records each request and each
@@ -185,6 +212,7 @@ def create_tinker_model(
     config = dict(model_config_dict or {})
     client: Any
     async_client: Any
+    memory = ReasoningMemory() if send_reasoning else None
     if transport == "native":
         if base_url is not None:
             raise ValueError("base_url applies to the 'openai' transport only")
@@ -196,6 +224,7 @@ def create_tinker_model(
             sampling_client=sampling_client,
             default_max_tokens=default_max_tokens,
             timeout=timeout,
+            reasoning_memory=memory,
         )
         token_counter = token_counter or counter
     elif transport == "openai":
@@ -203,6 +232,8 @@ def create_tinker_model(
             raise ValueError(
                 "service_client, sampling_client and renderer apply to the 'native' transport only"
             )
+        if send_reasoning:
+            raise ValueError("send_reasoning applies to the 'native' transport only")
         client, async_client = _openai_clients(base_url, timeout=timeout, max_retries=max_retries)
     else:
         raise ValueError(f"unknown transport {transport!r}; use 'native' or 'openai'")
@@ -212,6 +243,10 @@ def create_tinker_model(
         async_client = recorder.wrap(
             async_client, agent_id=agent_id, transport=transport, asynchronous=True
         )
+    if memory is not None:
+        # Around the recorder: a record then has the messages as the model got them.
+        client = ReasoningClient(client, memory)
+        async_client = AsyncReasoningClient(async_client, memory)
 
     backend: BaseModelBackend = ModelFactory.create(
         model_platform=ModelPlatformType.OPENAI_COMPATIBLE_MODEL,
@@ -235,6 +270,7 @@ def _native_clients(
     sampling_client: SamplingClientLike | None,
     default_max_tokens: int,
     timeout: float | None,
+    reasoning_memory: ReasoningMemory | None = None,
 ) -> tuple[TinkerChatClient, AsyncTinkerChatClient, BaseTokenCounter]:
     # Checked here, before a sampling client is created on Tinker.
     if default_max_tokens < 1:
@@ -277,7 +313,7 @@ def _native_clients(
     return (
         TinkerChatClient(sampling_client, loaded, **shared),
         AsyncTinkerChatClient(sampling_client, loaded, **shared),
-        TokenizerTokenCounter(loaded.tokenizer),
+        TokenizerTokenCounter(loaded.tokenizer, reasoning_memory=reasoning_memory),
     )
 
 

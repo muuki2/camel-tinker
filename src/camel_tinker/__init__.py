@@ -25,7 +25,7 @@ from .dataset import (
 from .recorder import TrajectoryRecorder
 from .trainer import TokenBudgetExceeded, TrainConfig, TrainingPlan, TrainResult, train
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "Conversation",
